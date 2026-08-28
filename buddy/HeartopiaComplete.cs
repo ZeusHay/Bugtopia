@@ -4468,6 +4468,11 @@ namespace HeartopiaMod
         private readonly List<int> netCookRecentRecipeIds = new List<int>(16);
         // Off keeps the shipped behaviour: the game's AutoFill decides what goes in each slot.
         private bool netCookSlotManualMode = false;
+        // World markers over captured stoves, and click-to-toggle on them.
+        private bool netCookShowStoveMarkers = false;
+        private bool netCookStovePickEnabled = false;
+        // Periodic stove discovery, replacing the Capture button.
+        private bool netCookAutoScanEnabled = false;
         // Hide recipes the current stock cannot cover.
         private bool netCookCookableOnly = false;
         // -1 = the grid shows recipes. >= 0 = it shows the candidate items for that slot.

@@ -327,6 +327,9 @@ namespace HeartopiaMod
             public bool netCookMoveIngredients;
             public bool netCookRememberStoves;
             public bool netCookSlotManualMode;
+            public bool netCookShowStoveMarkers;
+            public bool netCookStovePickEnabled;
+            public bool netCookAutoScanEnabled;
             public bool netCookCookableOnly;
             public string netCookSlotPrefs;
             public bool netCookCaptureOwnOnly;

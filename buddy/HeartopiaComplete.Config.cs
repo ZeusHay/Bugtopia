@@ -337,6 +337,9 @@ namespace HeartopiaMod
             data.netCookMoveIngredients = this.netCookMoveIngredients;
             data.netCookRememberStoves = this.netCookRememberStoves;
             data.netCookSlotManualMode = this.netCookSlotManualMode;
+            data.netCookShowStoveMarkers = this.netCookShowStoveMarkers;
+            data.netCookStovePickEnabled = this.netCookStovePickEnabled;
+            data.netCookAutoScanEnabled = this.netCookAutoScanEnabled;
             data.netCookCookableOnly = this.netCookCookableOnly;
             data.netCookSlotPrefs = this.SerializeNetCookSlotPrefs();
             data.netCookCaptureOwnOnly = this.netCookCaptureOwnOnly;
@@ -712,6 +715,9 @@ namespace HeartopiaMod
             this.netCookMoveIngredients = data.netCookMoveIngredients;
             this.netCookRememberStoves = data.netCookRememberStoves;
             this.netCookSlotManualMode = data.netCookSlotManualMode;
+            this.netCookShowStoveMarkers = data.netCookShowStoveMarkers;
+            this.netCookStovePickEnabled = data.netCookStovePickEnabled;
+            this.netCookAutoScanEnabled = data.netCookAutoScanEnabled;
             this.netCookCookableOnly = data.netCookCookableOnly;
             this.DeserializeNetCookSlotPrefs(data.netCookSlotPrefs);
             this.netCookCaptureOwnOnly = data.netCookCaptureOwnOnly;

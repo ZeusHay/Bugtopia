@@ -621,6 +621,14 @@ namespace HeartopiaMod
                     continue;
                 }
 
+                // Stoves the player switched off in the world stay in the captured set, so the
+                // marker and the count still show them, but are never acted on. Skipping here
+                // instead of removing keeps Remember Stoves and the registry untouched.
+                if (this.IsNetCookTargetExcluded(target.CookerNetId))
+                {
+                    continue;
+                }
+
                 attempted = true;
                 processedTargets++;
                 this.ApplyNetCookTargetContext(target);
@@ -924,6 +932,14 @@ namespace HeartopiaMod
                 }
 
                 if (now < target.NextActionAt)
+                {
+                    continue;
+                }
+
+                // Stoves the player switched off in the world stay in the captured set, so the
+                // marker and the count still show them, but are never acted on. Skipping here
+                // instead of removing keeps Remember Stoves and the registry untouched.
+                if (this.IsNetCookTargetExcluded(target.CookerNetId))
                 {
                     continue;
                 }
@@ -3503,9 +3519,28 @@ namespace HeartopiaMod
             return true;
         }
 
+        // World markers over the captured stoves.
+        //
+        // Position resolution is the expensive part (one AuraMono invoke per stove), and stoves do
+        // not move, so it happens HERE, on capture and on selection change, never per frame. The
+        // overlay itself redraws from the cached positions.
+        //
+        // Three states, distinguished by colour rather than by extra elements, because with a few
+        // hundred stoves the screen is the scarce resource, not the CPU:
+        //   under the cursor : white, always labelled
+        //   excluded         : dim grey, no label
+        //   included         : amber, labelled while the set is small
         private void SyncNetCookCaptureDebugEsp()
         {
             HeartopiaComplete.DebugEspClearGroup("mass-cook-capture");
+            if (!this.netCookShowStoveMarkers)
+            {
+                return;
+            }
+
+            // Labels stop being useful long before they stop being drawable: past this many stoves
+            // the tags overlap into a wall of text, so only the interesting ones keep theirs.
+            bool labelAll = this.netCookTargets.Count <= NetCookStoveMarkerLabelLimit;
 
             for (int i = 0; i < this.netCookTargets.Count; i++)
             {
@@ -3515,22 +3550,40 @@ namespace HeartopiaMod
                     continue;
                 }
 
-                Vector3 debugPosition = debugTarget.WorldPosition;
-                string debugKey = "mass-cook-capture-" + debugTarget.CookerNetId;
-                string debugLabel =
-                    "Stove " + (i + 1)
-                    + "\nNetId " + debugTarget.CookerNetId
-                    + "\nStatic " + debugTarget.CookerStaticId + " | Type " + debugTarget.CookerType;
+                bool hovered = this.netCookHoverCookerNetId != 0U
+                    && debugTarget.CookerNetId == this.netCookHoverCookerNetId;
+                bool excluded = this.IsNetCookTargetExcluded(debugTarget.CookerNetId);
+
+                Color color;
+                if (hovered)
+                {
+                    color = Color.white;
+                }
+                else if (excluded)
+                {
+                    color = new Color(0.45f, 0.45f, 0.45f);
+                }
+                else
+                {
+                    color = new Color(1f, 0.65f, 0.2f);
+                }
+
+                string debugLabel = (hovered || labelAll)
+                    ? ("Stove " + (i + 1) + (excluded ? " (off)" : string.Empty))
+                    : string.Empty;
+
                 HeartopiaComplete.DebugEspUpsert(
-                    debugKey,
-                    debugPosition,
+                    "mass-cook-capture-" + debugTarget.CookerNetId,
+                    debugTarget.WorldPosition,
                     debugLabel,
-                    new Color(1f, 0.65f, 0.2f),
+                    color,
                     "mass-cook-capture",
                     0f,
-                    true);
+                    hovered);
             }
         }
+
+        private const int NetCookStoveMarkerLabelLimit = 24;
 
         private bool ShouldForceNetCookDeferredBroadRefresh(out string reason)
         {

@@ -176,6 +176,9 @@ namespace HeartopiaMod
             public Toggle StatusDiagToggle;
             public Toggle ManualIngredientsToggle;
             public Toggle CookableOnlyToggle;
+            public Toggle AutoScanToggle;
+            public Toggle StoveMarkersToggle;
+            public Toggle StovePickToggle;
             public readonly List<Image> SlotButtonIcons = new List<Image>();
             public readonly List<int> SlotButtonIconTexIds = new List<int>();
             public readonly List<GameObject> SlotButtons = new List<GameObject>();
@@ -242,7 +245,16 @@ namespace HeartopiaMod
         // down is owned by the relayout (both branches shift it).
         // Seven toggles now, stepping 38 from 150: the last one sits at 378, so the
         // conditional block below them starts one step further down than it used to.
-        private const float UguiMassCookConditionalTopY = 416f;
+        // Top of the tab, in order: Reset (50), Clean Up (100), the status card moved up from
+        // the bottom (150), then the toggles, then the conditional block. Ten toggles now, so the
+        // stack is expressed in terms of a base and a step instead of ten literals.
+        private const float UguiMassCookStatusCardY = 150f;
+        private const float UguiMassCookStatusCardH = 118f;
+        private const float UguiMassCookTogglesTopY = 284f;
+        private const float UguiMassCookToggleStep = 38f;
+        private const int UguiMassCookToggleCount = 10;
+        private const float UguiMassCookConditionalTopY =
+            UguiMassCookTogglesTopY + (UguiMassCookToggleCount * UguiMassCookToggleStep) + 12f;
         private const float UguiMassCookRecipePanelHeight = 300f;
         private const float UguiMassCookRecipeRowStep = 28f;       // :275 — 24-tall rows stepping 28
 
@@ -353,15 +365,19 @@ namespace HeartopiaMod
             // -------- Capture / Reset row (:93-124) --------
             handle.CaptureButton = this.CreateUguiPrimaryButton(scrollContent, "CaptureButton",
                 this.L("Capture Stoves"), new System.Action(this.OnUguiFeaturesMassCookCaptureClicked));
+            // Capture is automatic now (NetCookAutoScanFeature). The button stays in the
+            // hierarchy but off-screen and inactive, so the handlers, the busy gating and the
+            // IMGUI twin keep working untouched.
             PlaceUguiTopLeft(handle.CaptureButton, rowX, 50f, halfW, 36f);
+            SetUguiGoActive(handle.CaptureButton, false);
 
             // Style-flip pair (file header): same rect, same handler, SetActive by netCookEnabled.
             handle.ResetButtonDefault = this.CreateUguiSecondaryButton(scrollContent, "ResetButtonDefault",
                 this.L("Reset Capture"), new System.Action(this.OnUguiFeaturesMassCookResetClicked));
-            PlaceUguiTopLeft(handle.ResetButtonDefault, rowX + halfW + 10f, 50f, halfW, 36f);
+            PlaceUguiTopLeft(handle.ResetButtonDefault, rowX, 50f, rowW, 36f);
             handle.ResetButtonDanger = this.CreateUguiDangerButton(scrollContent, "ResetButtonDanger",
                 this.L("Reset Capture"), new System.Action(this.OnUguiFeaturesMassCookResetClicked));
-            PlaceUguiTopLeft(handle.ResetButtonDanger, rowX + halfW + 10f, 50f, halfW, 36f);
+            PlaceUguiTopLeft(handle.ResetButtonDanger, rowX, 50f, rowW, 36f);
 
             // -------- Clean Up Finished Food (:126-133) --------
             handle.CleanupButton = this.CreateUguiPrimaryButton(scrollContent, "CleanupButton",
@@ -372,34 +388,49 @@ namespace HeartopiaMod
             handle.MiniGameOnlyToggle = this.CreateUguiCheckbox(scrollContent, "MiniGameOnlyToggle",
                 this.L("Mini Game Only"), this.netCookMiniGameOnly,
                 new System.Action<bool>(this.OnUguiFeaturesMassCookMiniGameOnlyToggled));
-            PlaceUguiTopLeft(handle.MiniGameOnlyToggle.gameObject, rowX, 150f, rowW, 24f);
+            PlaceUguiTopLeft(handle.MiniGameOnlyToggle.gameObject, rowX, UguiMassCookTogglesTopY, rowW, 24f);
             handle.RememberStovesToggle = this.CreateUguiCheckbox(scrollContent, "RememberStovesToggle",
                 this.L("Remember Stoves"), this.netCookRememberStoves,
                 new System.Action<bool>(this.OnUguiFeaturesMassCookRememberStovesToggled));
-            PlaceUguiTopLeft(handle.RememberStovesToggle.gameObject, rowX, 188f, rowW, 24f);
+            PlaceUguiTopLeft(handle.RememberStovesToggle.gameObject, rowX, UguiMassCookTogglesTopY + 1 * UguiMassCookToggleStep, rowW, 24f);
             handle.CaptureOwnToggle = this.CreateUguiCheckbox(scrollContent, "CaptureOwnToggle",
                 this.L("Capture Own"), this.netCookCaptureOwnOnly,
                 new System.Action<bool>(this.OnUguiFeaturesMassCookCaptureOwnToggled));
-            PlaceUguiTopLeft(handle.CaptureOwnToggle.gameObject, rowX, 226f, rowW, 24f);
+            PlaceUguiTopLeft(handle.CaptureOwnToggle.gameObject, rowX, UguiMassCookTogglesTopY + 2 * UguiMassCookToggleStep, rowW, 24f);
             handle.CaptureRadiusToggle = this.CreateUguiCheckbox(scrollContent, "CaptureRadiusToggle",
                 this.L("Capture Radius"), this.netCookCaptureRadiusOnly,
                 new System.Action<bool>(this.OnUguiFeaturesMassCookCaptureRadiusToggled));
-            PlaceUguiTopLeft(handle.CaptureRadiusToggle.gameObject, rowX, 264f, rowW, 24f);
+            PlaceUguiTopLeft(handle.CaptureRadiusToggle.gameObject, rowX, UguiMassCookTogglesTopY + 3 * UguiMassCookToggleStep, rowW, 24f);
             handle.StatusDiagToggle = this.CreateUguiCheckbox(scrollContent, "StatusDiagToggle",
                 this.L("Status Diagnostics (log)"), this.netCookStatusDiagEnabled,
                 new System.Action<bool>(this.OnUguiFeaturesMassCookStatusDiagToggled));
-            PlaceUguiTopLeft(handle.StatusDiagToggle.gameObject, rowX, 302f, rowW, 24f);
+            PlaceUguiTopLeft(handle.StatusDiagToggle.gameObject, rowX, UguiMassCookTogglesTopY + 4 * UguiMassCookToggleStep, rowW, 24f);
 
             // Manual ingredients: off keeps the shipped behaviour (the game's AutoFill decides).
             handle.ManualIngredientsToggle = this.CreateUguiCheckbox(scrollContent, "ManualIngredientsToggle",
                 this.L("Pick Ingredients"), this.netCookSlotManualMode,
                 new System.Action<bool>(this.OnUguiFeaturesMassCookManualIngredientsToggled));
-            PlaceUguiTopLeft(handle.ManualIngredientsToggle.gameObject, rowX, 340f, rowW, 24f);
+            PlaceUguiTopLeft(handle.ManualIngredientsToggle.gameObject, rowX, UguiMassCookTogglesTopY + 5 * UguiMassCookToggleStep, rowW, 24f);
 
             handle.CookableOnlyToggle = this.CreateUguiCheckbox(scrollContent, "CookableOnlyToggle",
                 this.L("Only What I Can Cook"), this.netCookCookableOnly,
                 new System.Action<bool>(this.OnUguiFeaturesMassCookCookableOnlyToggled));
-            PlaceUguiTopLeft(handle.CookableOnlyToggle.gameObject, rowX, 378f, rowW, 24f);
+            PlaceUguiTopLeft(handle.CookableOnlyToggle.gameObject, rowX, UguiMassCookTogglesTopY + 6 * UguiMassCookToggleStep, rowW, 24f);
+
+            handle.AutoScanToggle = this.CreateUguiCheckbox(scrollContent, "AutoScanToggle",
+                this.L("Auto Scan Stoves"), this.netCookAutoScanEnabled,
+                new System.Action<bool>(this.OnUguiFeaturesMassCookAutoScanToggled));
+            PlaceUguiTopLeft(handle.AutoScanToggle.gameObject, rowX, UguiMassCookTogglesTopY + 7 * UguiMassCookToggleStep, rowW, 24f);
+
+            handle.StoveMarkersToggle = this.CreateUguiCheckbox(scrollContent, "StoveMarkersToggle",
+                this.L("Show Stove Markers"), this.netCookShowStoveMarkers,
+                new System.Action<bool>(this.OnUguiFeaturesMassCookStoveMarkersToggled));
+            PlaceUguiTopLeft(handle.StoveMarkersToggle.gameObject, rowX, UguiMassCookTogglesTopY + 8 * UguiMassCookToggleStep, rowW, 24f);
+
+            handle.StovePickToggle = this.CreateUguiCheckbox(scrollContent, "StovePickToggle",
+                this.L("Click Stoves To Toggle"), this.netCookStovePickEnabled,
+                new System.Action<bool>(this.OnUguiFeaturesMassCookStovePickToggled));
+            PlaceUguiTopLeft(handle.StovePickToggle.gameObject, rowX, UguiMassCookTogglesTopY + 9 * UguiMassCookToggleStep, rowW, 24f);
 
             // -------- ASSIST MODE card (:210-225 — mini-game branch; height via relayout) --------
             string assistModeDescription = this.L("Handles cooking mini-game prompts and auto-collects finished food. It will not prepare or start cooking.");
@@ -597,6 +628,7 @@ namespace HeartopiaMod
 
             // -------- Status card (:379-402 — 118 tall; children card-local) --------
             handle.StatusCard = this.CreateUguiGo("StatusCard", scrollContent);
+            PlaceUguiTopLeft(handle.StatusCard, rowX, UguiMassCookStatusCardY, rowW, UguiMassCookStatusCardH);
             this.AddUguiImage(handle.StatusCard, this.UguiKitPanelBg(), true, 1f);
 
             GameObject statusTitle = this.CreateUguiLabel(handle.StatusCard.transform, "StatusTitle",
@@ -738,8 +770,6 @@ namespace HeartopiaMod
             PlaceUguiTopLeft(handle.SettingsCard, rowX, yCur, rowW, 112f);
             yCur += 126f;
 
-            PlaceUguiTopLeft(handle.StatusCard, rowX, yCur, rowW, 118f);
-            yCur += 132f;
 
             this.SetUguiScrollContentHeight(handle.ScrollContent, yCur + 20f); // :404 — return num + 20
         }
@@ -1191,6 +1221,9 @@ namespace HeartopiaMod
                 return;
             }
 
+            this.ProcessNetCookAutoScan();
+            this.ProcessNetCookStovePicking();
+
             try
             {
                 // Busy gates — re-evaluated every gated frame (:94-97 is time-dependent).
@@ -1212,6 +1245,9 @@ namespace HeartopiaMod
                 this.SyncUguiToggleFromField(handle.StatusDiagToggle, this.netCookStatusDiagEnabled);
                 this.SyncUguiToggleFromField(handle.ManualIngredientsToggle, this.netCookSlotManualMode);
                 this.SyncUguiToggleFromField(handle.CookableOnlyToggle, this.netCookCookableOnly);
+                this.SyncUguiToggleFromField(handle.AutoScanToggle, this.netCookAutoScanEnabled);
+                this.SyncUguiToggleFromField(handle.StoveMarkersToggle, this.netCookShowStoveMarkers);
+                this.SyncUguiToggleFromField(handle.StovePickToggle, this.netCookStovePickEnabled);
                 this.SyncUguiToggleFromField(handle.MoveIngredientsToggle, this.netCookMoveIngredients);
                 this.SyncUguiToggleFromField(handle.UseAllIngredientsToggle, this.netCookUseAllIngredients);
                 this.SyncUguiToggleFromField(handle.UseUniversalIngredientToggle, this.netCookUseUniversalIngredient);
@@ -1323,12 +1359,20 @@ namespace HeartopiaMod
                     string.Format("{0:F0}m", this.netCookScanRadiusMeters));
 
                 // Status card — LIVE stats + the fallback-vs-live status text (file header).
+                int excludedStoves = this.GetNetCookExcludedCount();
                 this.SyncUguiSelfLabelText(handle.StovesValueLabel, ref handle.StovesShown,
-                    this.netCookTargets.Count.ToString());
+                    excludedStoves > 0
+                        ? ((this.netCookTargets.Count - excludedStoves).ToString() + "/" + this.netCookTargets.Count.ToString())
+                        : this.netCookTargets.Count.ToString());
                 this.SyncUguiSelfLabelText(handle.SentValueLabel, ref handle.SentShown,
                     this.netCookSentCount.ToString());
+                string massCookStatusText = this.BuildUguiFeaturesMassCookStatusText();
+                if (this.netCookAutoScanEnabled)
+                {
+                    massCookStatusText += "  |  " + this.GetNetCookAutoScanStatus();
+                }
                 this.SyncUguiSelfLabelText(handle.StatusTextLabel, ref handle.StatusTextShown,
-                    this.BuildUguiFeaturesMassCookStatusText());
+                    massCookStatusText);
 
                 // Conditional-layout signature (branch, dropdown-open, assist height).
                 this.RefreshUguiFeaturesMassCookLayout(handle);
@@ -1561,6 +1605,34 @@ namespace HeartopiaMod
                 this.SyncUguiFeaturesMassCookRecipeRows(handle);
                 this.SyncUguiFeaturesMassCookSlotRow(handle);
             }
+        }
+
+        private void OnUguiFeaturesMassCookAutoScanToggled(bool value)
+        {
+            this.netCookAutoScanEnabled = value;
+            // Scan on the next tick rather than waiting out a full interval after the user asked.
+            this.nextNetCookAutoScanAt = 0f;
+            this.SaveKeybinds();
+        }
+
+        private void OnUguiFeaturesMassCookStoveMarkersToggled(bool value)
+        {
+            this.netCookShowStoveMarkers = value;
+            this.SaveKeybinds();
+            // Draws the markers now, or clears the group when switched off.
+            this.SyncNetCookCaptureDebugEsp();
+        }
+
+        private void OnUguiFeaturesMassCookStovePickToggled(bool value)
+        {
+            this.netCookStovePickEnabled = value;
+            // Picking with nothing drawn is aiming blind, so turning it on turns markers on too.
+            if (value && !this.netCookShowStoveMarkers)
+            {
+                this.netCookShowStoveMarkers = true;
+            }
+            this.SaveKeybinds();
+            this.SyncNetCookCaptureDebugEsp();
         }
 
         private void OnUguiFeaturesMassCookCookableOnlyToggled(bool value)

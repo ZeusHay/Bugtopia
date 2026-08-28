@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
@@ -21,6 +21,7 @@ namespace HeartopiaMod
 
         private readonly Dictionary<string, VisualDebugEspEntry> visualDebugEspEntries = new Dictionary<string, VisualDebugEspEntry>(StringComparer.Ordinal);
         private bool visualDebugEspOwnerChecked = false;
+        private readonly List<string> visualDebugEspKeyBuffer = new List<string>(64);
         private bool visualDebugEspOwnerAllowed = false;
 
         public static void DebugEspUpsert(string key, Vector3 position, string label = null, string group = "global", float durationSeconds = 0f)
@@ -68,6 +69,14 @@ namespace HeartopiaMod
 
         private bool IsVisualDebugEspOwnerAllowed()
         {
+            // Stove markers are a shipped Mass Cook feature, not a developer probe, so the
+            // owner gate does not apply while the user has asked for them. Everything else
+            // behind this gate stays developer-only.
+            if (this.netCookShowStoveMarkers)
+            {
+                return true;
+            }
+
             if (this.visualDebugEspOwnerChecked)
             {
                 return this.visualDebugEspOwnerAllowed;
@@ -90,6 +99,11 @@ namespace HeartopiaMod
 
         private bool IsVisualDebugEspEnabled()
         {
+            if (this.netCookShowStoveMarkers)
+            {
+                return true;
+            }
+
             if (!NetCookLogsEnabled && !PuzzleLogsEnabled)
             {
                 return false;
@@ -170,7 +184,11 @@ namespace HeartopiaMod
 
             float now = Time.unscaledTime;
 
-            foreach (string key in this.visualDebugEspEntries.Keys.ToList())
+            // Reused buffer: with a couple of hundred markers a fresh Keys.ToList() every
+            // frame is a per-frame allocation of the whole key set, and this runs in LateUpdate.
+            this.visualDebugEspKeyBuffer.Clear();
+            this.visualDebugEspKeyBuffer.AddRange(this.visualDebugEspEntries.Keys);
+            foreach (string key in this.visualDebugEspKeyBuffer)
             {
                 VisualDebugEspEntry entry = this.visualDebugEspEntries[key];
                 if (entry == null)
