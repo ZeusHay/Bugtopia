@@ -553,18 +553,50 @@ namespace HeartopiaMod
         {
             this.netCookRecipeEntries.Clear();
             this.netCookVisibleRecipeEntries.Clear();
+            this.netCookRecentRecipeIds.Clear();
             this.netCookRecipeCookerTypes.Clear();
             this.netCookRecipeRequirementsCache.Clear();
             this.netCookRecipeCacheCookerStaticId = 0;
+            this.netCookRecipeCacheCookerType = 0;
             this.netCookRecipeCacheFailureCookerStaticId = 0;
             this.nextNetCookRecipeCacheRetryAt = 0f;
             this.nextNetCookMaxRefreshAt = 0f;
+        }
+
+        // A recipe cache is only usable while the cooker TYPE it was built under still matches the
+        // one being filtered against.
+        //
+        // The failure this prevents, observed in a 226-stove homeland: the world-cooker event
+        // registers stoves with `type=0` (the event carries the static id but not the type), so a
+        // cache built from that state never populates netCookRecipeCookerTypes — the fill is
+        // guarded by `if (netCookCookerType > 0)`. A later capture resolves the same stove as
+        // static=370001 type=1. The staticId still matches, so the cache looked fresh; but
+        // GetVisibleNetCookRecipeEntries requires every recipe to be present in that (empty) map
+        // and dropped all of them. Symptom: "recipe cache ready=True visibleRecipes=0" and a RECIPE
+        // dropdown stuck on None with hundreds of stoves captured.
+        //
+        // IsSameNetCookCookerFamily cannot catch this on its own: with one side's type at 0 it
+        // falls through to comparing static ids, which match, so the capture path concluded the
+        // cooker had not changed.
+        //
+        // A cache built at type 0 while the type is now known is therefore stale by definition.
+        // The reverse (built with a type, type now unknown) stays usable: the map is populated and
+        // the filter is skipped entirely while netCookCookerType is 0.
+        private bool IsNetCookRecipeCacheTypeUsable()
+        {
+            if (this.netCookCookerType <= 0)
+            {
+                return true;
+            }
+
+            return this.netCookRecipeCacheCookerType == this.netCookCookerType;
         }
 
         private bool HasFreshNetCookRecipeCache()
         {
             return this.netCookRecipeEntries.Count > 0
                 && this.netCookRecipeCacheCookerStaticId == this.netCookCookerStaticId
+                && this.IsNetCookRecipeCacheTypeUsable()
                 && this.netCookRecipeCacheFailureCookerStaticId != this.netCookCookerStaticId;
         }
 
@@ -4840,7 +4872,12 @@ namespace HeartopiaMod
                 return true;
             }
 
-            if (this.netCookRecipeEntries.Count > 0 && this.netCookRecipeCacheCookerStaticId == this.netCookCookerStaticId)
+            // Same staticId is not enough: a cache built while the cooker type was still unknown
+            // carries an empty recipeId -> cookerType map, and the visible-list filter then drops
+            // every recipe (see IsNetCookRecipeCacheTypeUsable).
+            if (this.netCookRecipeEntries.Count > 0
+                && this.netCookRecipeCacheCookerStaticId == this.netCookCookerStaticId
+                && this.IsNetCookRecipeCacheTypeUsable())
             {
                 return true;
             }
@@ -4859,6 +4896,9 @@ namespace HeartopiaMod
 
                 if (this.TryBuildNetCookRecipeCacheFromCookingSystemAllRecipesAuraMono())
                 {
+                    // Recents ride along with the full list: both are keyed on the same
+                    // cookerStaticId, so refreshing them apart would let the groups disagree.
+                    this.TryRefreshNetCookRecentRecipeIdsAuraMono();
                     this.ResetNetCookRecipeCacheRetry();
                     return this.netCookRecipeEntries.Count > 0;
                 }
@@ -5023,6 +5063,7 @@ namespace HeartopiaMod
                 }
 
                 this.netCookRecipeCacheCookerStaticId = this.netCookCookerStaticId;
+                this.netCookRecipeCacheCookerType = this.netCookCookerType;
                 if (this.netCookRecipeEntries.Count <= 0)
                 {
                     this.NetCookLog("CookingSystem AuraMono GetAllRecipes produced no usable recipes.");
@@ -5035,6 +5076,108 @@ namespace HeartopiaMod
             catch (Exception ex)
             {
                 this.NetCookLog("CookingSystem AuraMono recipe cache exception: " + ex.Message);
+                return false;
+            }
+        }
+
+        // The game already keeps a recently-cooked list and already filters it to one cooker type:
+        // CookingSystem.GetRecentRecipes(cookerStaticId) walks ICookingClientService's
+        // CookingRecentComponent.RecentRecipe and drops entries whose cookerType does not match.
+        // Same shape as GetAllRecipes above (arity 1, List<CookingRecipe>), so this reads the ids
+        // through the same enumeration and member-probe path.
+        //
+        // Failure here is never fatal: the dropdown simply shows no RECENT group. A missing method
+        // on a future build must not take the recipe list down with it.
+        private unsafe bool TryRefreshNetCookRecentRecipeIdsAuraMono()
+        {
+            this.netCookRecentRecipeIds.Clear();
+
+            try
+            {
+                if (this.netCookCookerStaticId <= 0)
+                {
+                    return false;
+                }
+
+                if (!this.TryResolveAuraMonoModule("XDTGameSystem.GameplaySystem.Cooking.CookingSystem", out IntPtr cookingSystemObj)
+                    || cookingSystemObj == IntPtr.Zero
+                    || auraMonoObjectGetClass == null
+                    || auraMonoRuntimeInvoke == null)
+                {
+                    return false;
+                }
+
+                IntPtr cookingSystemClass = auraMonoObjectGetClass(cookingSystemObj);
+                if (cookingSystemClass == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                IntPtr getRecentMethod = this.FindAuraMonoMethodOnHierarchy(cookingSystemClass, "GetRecentRecipes", 1);
+                if (getRecentMethod == IntPtr.Zero)
+                {
+                    this.NetCookLog("CookingSystem AuraMono GetRecentRecipes unavailable — recent group hidden.");
+                    return false;
+                }
+
+                IntPtr exc = IntPtr.Zero;
+                int cookerStaticId = this.netCookCookerStaticId;
+                IntPtr* args = stackalloc IntPtr[1];
+                args[0] = (IntPtr)(&cookerStaticId);
+                IntPtr recentListObj = auraMonoRuntimeInvoke(getRecentMethod, cookingSystemObj, (IntPtr)args, ref exc);
+                if (exc != IntPtr.Zero || recentListObj == IntPtr.Zero)
+                {
+                    // A player who has never cooked on this cooker type gets a null list, not an
+                    // error — that is an empty recent group, not a failure worth logging loudly.
+                    return false;
+                }
+
+                List<IntPtr> recentItems = new List<IntPtr>(32);
+                List<uint> recentPins = new List<uint>();
+                try
+                {
+                    if (!this.TryEnumerateAuraMonoCollectionItems(recentListObj, recentItems, recentPins) || recentItems.Count <= 0)
+                    {
+                        return false;
+                    }
+
+                    for (int i = 0; i < recentItems.Count; i++)
+                    {
+                        IntPtr recipeObj = recentItems[i];
+                        if (recipeObj == IntPtr.Zero)
+                        {
+                            continue;
+                        }
+
+                        int recipeId = 0;
+                        if (!this.TryGetMonoInt32Member(recipeObj, "staticId", out recipeId)
+                            && !this.TryGetMonoInt32Member(recipeObj, "StaticId", out recipeId)
+                            && !this.TryGetMonoIntMember(recipeObj, "staticId", out recipeId)
+                            && !this.TryGetMonoIntMember(recipeObj, "StaticId", out recipeId))
+                        {
+                            continue;
+                        }
+
+                        // The game can list the same dish twice; the dropdown must not.
+                        if (recipeId > 0 && !this.netCookRecentRecipeIds.Contains(recipeId))
+                        {
+                            this.netCookRecentRecipeIds.Add(recipeId);
+                        }
+                    }
+                }
+                finally
+                {
+                    FreeAuraMonoPins(recentPins);
+                }
+
+                this.NetCookLog("Recent recipes: " + this.netCookRecentRecipeIds.Count
+                    + " for cookerStaticId=" + this.netCookCookerStaticId + ".");
+                return this.netCookRecentRecipeIds.Count > 0;
+            }
+            catch (Exception ex)
+            {
+                this.netCookRecentRecipeIds.Clear();
+                this.NetCookLog("CookingSystem AuraMono GetRecentRecipes exception: " + ex.Message);
                 return false;
             }
         }
@@ -5234,6 +5377,26 @@ namespace HeartopiaMod
 
             this.netCookVisibleRecipeEntries.Sort((a, b) =>
             {
+                // Recently cooked dishes float to the top, in the order the GAME lists them
+                // (newest first) rather than alphabetically — that ordering is the whole point of
+                // the group. Everything else keeps the original name sort below it.
+                int rankA = this.netCookRecentRecipeIds.IndexOf(a.Key);
+                int rankB = this.netCookRecentRecipeIds.IndexOf(b.Key);
+                if (rankA != rankB)
+                {
+                    if (rankA < 0)
+                    {
+                        return 1;
+                    }
+
+                    if (rankB < 0)
+                    {
+                        return -1;
+                    }
+
+                    return rankA.CompareTo(rankB);
+                }
+
                 string nameA = a.Value ?? string.Empty;
                 string nameB = b.Value ?? string.Empty;
                 int byName = string.Compare(nameA, nameB, StringComparison.OrdinalIgnoreCase);

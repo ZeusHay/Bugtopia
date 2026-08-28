@@ -397,6 +397,10 @@ namespace HeartopiaMod
                     {
                         auraMonoWorldEpoch++;
                         ModLogger.Msg("[AuraMono] Active scene changed — world epoch -> " + auraMonoWorldEpoch + " (cached object pointers will re-resolve).");
+                        // A new scene is a new town (whether Town Hop asked for it or the player
+                        // travelled by hand). Re-arm the settle window: judging a town before its
+                        // radar list exists reads as "empty" and would hop straight back out.
+                        try { this.NoteFarmTownHopWorldChanged(); } catch { }
                     }
                 }
             }

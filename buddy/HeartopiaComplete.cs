@@ -4456,10 +4456,25 @@ namespace HeartopiaMod
         private bool netCookRecipeDropdownOpen = false;
         private Vector2 netCookRecipeScrollPos = Vector2.zero;
         private string netCookRecipeSearchText = "";
+        // Farm Town Hop (FarmTownHopFeature.cs). Persisted; everything else about the feature is
+        // session state. Default OFF — a town hop drops the connection and replays a loading
+        // screen, so it is never something a user gets without asking for it.
+        private bool farmTownHopEnabled = false;
+        private int farmTownHopEmptyCyclesThreshold = 3;
+
         private readonly List<KeyValuePair<int, string>> netCookRecipeEntries = new List<KeyValuePair<int, string>>(256);
         private readonly List<KeyValuePair<int, string>> netCookVisibleRecipeEntries = new List<KeyValuePair<int, string>>(256);
+        // Recipe ids the GAME lists as recently cooked, newest first, already filtered to the
+        // captured cooker's type by CookingSystem.GetRecentRecipes. Rebuilt alongside the recipe
+        // cache and never persisted: it is the game's own state, not the mod's.
+        private readonly List<int> netCookRecentRecipeIds = new List<int>(16);
         private readonly Dictionary<int, int> netCookRecipeCookerTypes = new Dictionary<int, int>();
         private int netCookRecipeCacheCookerStaticId = 0;
+        // Cooker TYPE the recipe cache was built under. The cache stores a recipeId ->
+        // cookerType map that is only filled while the type is known, so a cache built at
+        // type 0 has an EMPTY map and the visible-list filter then rejects every recipe.
+        // Stamping the type is what lets that cache be recognised as stale.
+        private int netCookRecipeCacheCookerType = 0;
         private int netCookRecipeCacheFailureCookerStaticId = 0;
         private float nextNetCookRecipeCacheRetryAt = 0f;
         private readonly List<uint> netCookMaterialNetIds = new List<uint>(16);

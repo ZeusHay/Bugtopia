@@ -878,7 +878,15 @@ namespace HeartopiaMod
                             bool flag22 = this.autoFarmTimer >= 5f;
                             if (flag22)
                             {
-                                this.autoFarmStatus = "No nodes found, cycling...";
+                                // This is the only place the farm concludes "nothing here" about a
+                                // whole spot rather than a single node, so it is where Town Hop
+                                // counts. The cycle continues either way: the hop is requested, not
+                                // waited on, and if it is refused (cooldown, cap, disabled) the
+                                // rotation carries on exactly as before.
+                                bool hopping = this.NoteFarmTownHopEmptyCycle();
+                                this.autoFarmStatus = hopping
+                                    ? "Town drained — moving to another town..."
+                                    : "No nodes found, cycling...";
                                 this.farmState = HeartopiaComplete.AutoFarmState.MovingToLocation;
                                 this.autoFarmTimer = 0f;
                             }
@@ -1292,6 +1300,10 @@ namespace HeartopiaMod
         // aura collect wait.
         private void BeginFarmNodeDwell(string nodeLabel)
         {
+            // Every "found a node, going to work it" path funnels through here, which makes it the
+            // one place that can honestly clear Town Hop's empty-cycle count: one live node
+            // anywhere in the rotation is proof the town is not drained.
+            this.NoteFarmTownHopNodeFound();
             this.ResetContaminationDwellState();
             bool contamination = string.Equals(nodeLabel, "Contaminated", StringComparison.Ordinal);
             this.autoFarmTargetIsContamination = contamination;

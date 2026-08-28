@@ -326,6 +326,8 @@ namespace HeartopiaMod
             public bool netCookMiniGameOnly;
             public bool netCookMoveIngredients;
             public bool netCookRememberStoves;
+            public bool farmTownHopEnabled;
+            public int farmTownHopEmptyCyclesThreshold;
             public bool netCookCaptureOwnOnly;
             public bool netCookCaptureRadiusOnly;
             public bool netCookUseAllIngredients;

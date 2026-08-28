@@ -145,6 +145,13 @@ namespace HeartopiaMod
             public string BoundValue;      // RAW entry value — the pick-status string uses this
             public string BoundDisplay;    // shown label (blank-fallback applied)
             public bool SelectedShown;
+            public Image Icon;             // dish icon — same game pipeline as the Bag/Warehouse grid
+            public int IconTexId;          // diffed so a bound row only re-assigns the sprite on change
+            // Recents are hoisted to the top of the list and marked with this badge rather than
+            // separated by a group header: rows are pooled at a FIXED step (UguiMassCookRecipeRowStep),
+            // so a header occupying its own slot would desync every index below it.
+            public GameObject Badge;
+            public bool BadgeShown;
         }
 
         private sealed class UguiShellFeaturesMassCookHandle
@@ -750,13 +757,71 @@ namespace HeartopiaMod
             this.WireUguiClick(btn.onClick, new System.Action(
                 () => this.OnUguiFeaturesMassCookRecipeRowClicked(captured)));
 
+            // Dish icon, left gutter. Sprite arrives asynchronously from the game's own atlas
+            // (same path the Bag/Warehouse grid uses), so the Image starts disabled and is only
+            // switched on once a texture actually lands — an enabled Image with a null sprite
+            // draws a white box.
+            GameObject iconGo = this.CreateUguiGo("Icon", root.transform);
+            row.Icon = this.AddUguiImage(iconGo, Color.white, false, 0f);
+            row.Icon.raycastTarget = false;   // the whole row is the button; the icon must not eat the click
+            row.Icon.enabled = false;
+            PlaceUguiTopLeft(iconGo, 4f, 2f, 20f, 20f);
+
             row.Label = this.CreateUguiLabel(root.transform, "Name", "", 11f, this.UguiKitTextColor(), false);
             this.TrySetUguiLabelBold(row.Label);
-            PlaceUguiTopLeft(row.Label, 8f, 1f, innerW - 16f, 22f); // :288
+            PlaceUguiTopLeft(row.Label, 28f, 1f, innerW - 36f - UguiMassCookRecipeBadgeWidth, 22f); // icon gutter + badge
+
+            row.Badge = this.CreateUguiLabel(root.transform, "Badge", this.L("RECENT"), 9f,
+                this.UguiKitAccent(), true);
+            PlaceUguiTopLeft(row.Badge, innerW - 8f - UguiMassCookRecipeBadgeWidth, 2f,
+                UguiMassCookRecipeBadgeWidth, 20f);
+            SetUguiGoActive(row.Badge, false);
+            row.BadgeShown = false;
 
             row.Root = root;
             return row;
         }
+
+        private const float UguiMassCookRecipeBadgeWidth = 46f;
+
+        // Dish icons come from the same request-once game pipeline the Bag/Warehouse and Auto Sell
+        // grids use, and land in the same texture store. A CookingRecipe's staticId IS an entity id
+        // (CookingRecipe.name is TableData.GetEntity(staticId).name), so the item icon resolver
+        // takes it unchanged — no separate recipe-art lookup exists or is needed.
+        private bool TryGetNetCookRecipeTexture(int recipeId, out Texture2D texture)
+        {
+            texture = null;
+            if (recipeId <= 0)
+            {
+                return false;
+            }
+
+            string key = "netcookrecipe:" + recipeId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (this.autoSellBagItemTextures.TryGetValue(key, out texture) && texture != null)
+            {
+                return true;
+            }
+
+            // Miss: kick the async load once. Rows show the name alone until it lands.
+            this.RequestGameItemIconByStaticId(recipeId, key);
+            texture = null;
+
+            // One line per recipe id, ever. The dropdown re-syncs every gated frame, so an
+            // unthrottled log here would be a per-frame flood; and the interesting question is
+            // only asked once anyway — did THIS id ever resolve an icon name at all.
+            if (this.netCookIconDiagLogged.Add(recipeId))
+            {
+                bool named = this.TryResolveGameIconName(recipeId, out string iconName);
+                ModLogger.Msg("[NetCookIcon] recipe " + recipeId
+                    + " iconName=" + (named ? iconName : "<unresolved>")
+                    + " storeKey=" + key);
+            }
+
+            return false;
+        }
+
+        // Diagnostic only: ids already reported by the probe above.
+        private readonly HashSet<int> netCookIconDiagLogged = new HashSet<int>();
 
         private void SyncUguiFeaturesMassCookRecipeRows(UguiShellFeaturesMassCookHandle handle)
         {
@@ -790,6 +855,37 @@ namespace HeartopiaMod
                     row.BoundValue = entry.Value;
                     row.BoundDisplay = display;
                     this.SetUguiLabelText(row.Label, display);
+                }
+
+                // Icon: diffed on texture identity, not presence — the async load replaces the
+                // texture for an already-bound row, and re-assigning a Sprite every frame would
+                // allocate a wrapper per frame for every visible row.
+                Texture2D rowTex;
+                this.TryGetNetCookRecipeTexture(entry.Key, out rowTex);
+                int rowTexId = (rowTex != null) ? rowTex.GetInstanceID() : 0;
+                if (rowTexId != row.IconTexId)
+                {
+                    row.IconTexId = rowTexId;
+                    if (row.Icon != null)
+                    {
+                        if (rowTex != null)
+                        {
+                            row.Icon.sprite = this.GetOrCreateUguiTransferSprite(rowTex);
+                            row.Icon.enabled = row.Icon.sprite != null;
+                        }
+                        else
+                        {
+                            row.Icon.sprite = null;
+                            row.Icon.enabled = false;
+                        }
+                    }
+                }
+
+                bool isRecent = this.netCookRecentRecipeIds.Contains(entry.Key);
+                if (isRecent != row.BadgeShown)
+                {
+                    row.BadgeShown = isRecent;
+                    SetUguiGoActive(row.Badge, isRecent);
                 }
 
                 // Selection diffs per bind (an IMGUI-twin pick or capture auto-select moves it).

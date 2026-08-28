@@ -118,6 +118,9 @@ namespace HeartopiaMod
             public GameObject StealthBlockStatusLabel;
             public string StealthBlockStatusShown;
             public Toggle NotifyFriendsToggle;
+            public Toggle TownHopToggle;              // Town Hop (FarmTownHopFeature.cs)
+            public GameObject TownHopStatusLabel;     // live count / cooldown / why it did not hop
+            public string TownHopStatusShown;
             public Toggle AutoStopToggle;
             public GameObject TimerCaption;       // timer row (auto-stop-only)
             public GameObject TimerColon1;
@@ -574,6 +577,18 @@ namespace HeartopiaMod
                 this.L("Stop When Friend Joins"), this.stealthBlockNotifyFriends,
                 new System.Action<bool>(this.OnUguiForagingNotifyFriendsToggled));
 
+            // Town Hop: when every waypoint in the rotation comes up empty, ask the game for a
+            // different town instead of pacing a drained one. Status label carries the live count
+            // and, when it declines to hop, the reason.
+            handle.TownHopToggle = this.CreateUguiCheckbox(settings.transform, "TownHopToggle",
+                this.L("Change Town When Empty"), this.farmTownHopEnabled,
+                new System.Action<bool>(this.OnUguiForagingTownHopToggled));
+            handle.TownHopStatusShown = this.GetFarmTownHopStatus();
+            handle.TownHopStatusLabel = this.CreateUguiLabel(settings.transform, "TownHopStatus",
+                handle.TownHopStatusShown, 11f,
+                new Color(stealthMuted.r, stealthMuted.g, stealthMuted.b, 0.9f), false);
+            this.TrySetUguiLabelWrapped(handle.TownHopStatusLabel);
+
             // Auto Stop Timer toggle + timer row (positions owned by the relayout — the toggle
             // rides below the Stealth row, which itself rides at 110 or 178 depending on the aura
             // block).
@@ -781,6 +796,16 @@ namespace HeartopiaMod
                 PlaceUguiTopLeft(handle.NotifyFriendsToggle.gameObject, 14f, rowY, 250f, 24f);
             }
 
+            rowY += 30f;
+            if (handle.TownHopToggle != null)
+            {
+                PlaceUguiTopLeft(handle.TownHopToggle.gameObject, 14f, rowY, 250f, 24f);
+            }
+            if (handle.TownHopStatusLabel != null)
+            {
+                PlaceUguiTopLeft(handle.TownHopStatusLabel, 270f, rowY + 3f, panelW - 282f, 22f);
+            }
+
             rowY += 34f;
             if (handle.AutoStopToggle != null)
             {
@@ -888,6 +913,14 @@ namespace HeartopiaMod
                 this.SyncUguiToggleFromField(handle.NotifyFriendsToggle, this.stealthBlockNotifyFriends);
                 this.SyncUguiSelfLabelText(handle.StealthBlockStatusLabel, ref handle.StealthBlockStatusShown,
                     this.GetStealthBlockStatus());
+                this.SyncUguiToggleFromField(handle.TownHopToggle, this.farmTownHopEnabled);
+                string townHopStatus = this.GetFarmTownHopStatus();
+                if (!string.Equals(townHopStatus, handle.TownHopStatusShown, StringComparison.Ordinal))
+                {
+                    handle.TownHopStatusShown = townHopStatus;
+                    this.SetUguiLabelText(handle.TownHopStatusLabel, townHopStatus);
+                }
+
                 this.SyncUguiToggleFromField(handle.AutoStopToggle, this.autoFarmAutoStopEnabled);
                 if (handle.AreaLoadSlider != null && Mathf.Abs(handle.AreaLoadSlider.value - this.areaLoadDelay) > 0.0005f)
                 {
@@ -1184,6 +1217,17 @@ namespace HeartopiaMod
         private void OnUguiForagingAutoStopToggled(bool value)
         {
             this.autoFarmAutoStopEnabled = value;
+        }
+
+        private void OnUguiForagingTownHopToggled(bool value)
+        {
+            this.farmTownHopEnabled = value;
+            // Turning it on mid-run must not inherit a count accumulated while it was off: those
+            // cycles were never judged against the threshold, and acting on them would hop on the
+            // very first empty area after the toggle.
+            this.farmTownHopEmptyCycles = 0;
+            this.farmTownHopArmedAt = Time.unscaledTime;
+            this.SaveKeybinds();
         }
 
         // Live parse-clamp-writeback core for one HH/MM/SS field — the IMGUI per-frame block

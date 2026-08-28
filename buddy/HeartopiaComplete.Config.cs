@@ -336,6 +336,8 @@ namespace HeartopiaMod
             data.netCookMiniGameOnly = this.netCookMiniGameOnly;
             data.netCookMoveIngredients = this.netCookMoveIngredients;
             data.netCookRememberStoves = this.netCookRememberStoves;
+            data.farmTownHopEnabled = this.farmTownHopEnabled;
+            data.farmTownHopEmptyCyclesThreshold = this.farmTownHopEmptyCyclesThreshold;
             data.netCookCaptureOwnOnly = this.netCookCaptureOwnOnly;
             data.netCookCaptureRadiusOnly = this.netCookCaptureRadiusOnly;
             data.netCookUseAllIngredients = this.netCookUseAllIngredients;
@@ -708,6 +710,12 @@ namespace HeartopiaMod
             this.netCookMiniGameOnly = data.netCookMiniGameOnly;
             this.netCookMoveIngredients = data.netCookMoveIngredients;
             this.netCookRememberStoves = data.netCookRememberStoves;
+            this.farmTownHopEnabled = data.farmTownHopEnabled;
+            // A config written before this field existed deserialises it as 0, which is not a
+            // threshold anyone chose. Treat any non-positive value as "unset" and use the default.
+            this.farmTownHopEmptyCyclesThreshold = data.farmTownHopEmptyCyclesThreshold > 0
+                ? Mathf.Clamp(data.farmTownHopEmptyCyclesThreshold, 1, 10)
+                : 3;
             this.netCookCaptureOwnOnly = data.netCookCaptureOwnOnly;
             this.netCookCaptureRadiusOnly = data.netCookCaptureRadiusOnly;
             this.netCookUseAllIngredients = data.netCookUseAllIngredients;
