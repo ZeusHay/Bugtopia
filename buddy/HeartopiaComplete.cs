@@ -4459,6 +4459,12 @@ namespace HeartopiaMod
         // Farm Town Hop (FarmTownHopFeature.cs). Persisted; everything else about the feature is
         // session state. Default OFF — a town hop drops the connection and replays a loading
         // screen, so it is never something a user gets without asking for it.
+        // Mass Cook ingredient picking (NetCookSlotPrefsFeature.cs). Off = the game's AutoFill
+        // decides, which is the behaviour that shipped.
+        private bool netCookSlotManualMode = false;
+        // -1 = the recipe grid is showing recipes. >= 0 = it is showing the candidate items for
+        // that slot index. Session state: the picker always opens on the recipe list.
+        private int netCookSlotPickerIndex = -1;
         private bool farmTownHopEnabled = false;
         private int farmTownHopEmptyCyclesThreshold = 3;
 

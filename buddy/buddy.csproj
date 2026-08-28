@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
     <Platform Condition="'$(Platform)' == ''">AnyCPU</Platform>
@@ -329,6 +329,7 @@
     <Compile Include="NavMeshWalkFeature.cs" />
     <Compile Include="TrackPathGraphFeature.cs" />
     <Compile Include="FarmTownHopFeature.cs" />
+    <Compile Include="NetCookSlotPrefsFeature.cs" />
     <Compile Include="FarmWalkFeature.cs" />
     <Compile Include="FarmWalkGeometryFeature.cs" />
     <Compile Include="QuestWalkFeature.cs" />

@@ -9910,6 +9910,14 @@ namespace HeartopiaMod
                         continue;
                     }
 
+                    // Manual ingredient choice runs BEFORE the universal top-up and after the game's
+                    // own AutoFill: real preferred stacks first, universal only for what is still
+                    // missing. A preference that cannot be met leaves the slot as AutoFill had it.
+                    if (this.netCookSlotManualMode)
+                    {
+                        this.TryApplyNetCookSlotPreference(cookingSystemObj, cookingSystemClass, slotObj, i, this.netCookRecipeId);
+                    }
+
                     bool hasFilledFlag = this.TryGetMonoBoolMember(slotObj, "filled", out bool filled);
                     if (hasFilledFlag && !filled && this.IsNetCookUniversalIngredientFillAllowed())
                     {
