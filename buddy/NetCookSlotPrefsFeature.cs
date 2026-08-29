@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -344,7 +344,10 @@ namespace HeartopiaMod
 
         // What the player actually owns that fits this slot. The game does the filtering: category
         // matching, removing stacks already consumed by other slots, and price ordering.
-        internal unsafe bool TryListNetCookSlotCandidates(int slotIndex, List<NetCookSlotCandidate> candidates, out string status)
+        // recipeId is required, not optional: GetSlotMaterials reads CookingSystem's SHARED
+        // _recipeDetail, so without pointing it at this recipe first the candidates belong to
+        // whichever recipe was inspected last.
+        internal unsafe bool TryListNetCookSlotCandidates(int recipeId, int slotIndex, List<NetCookSlotCandidate> candidates, out string status)
         {
             status = string.Empty;
             candidates.Clear();
@@ -364,6 +367,25 @@ namespace HeartopiaMod
                 if (getSlotMaterialsMethod == IntPtr.Zero)
                 {
                     status = "GetSlotMaterials unavailable.";
+                    return false;
+                }
+
+                // Point the shared detail at this recipe before asking about its slots.
+                IntPtr initDetailMethod = this.FindAuraMonoMethodOnHierarchy(cookingSystemClass, "InitCookingRecipeDetail", 1);
+                if (initDetailMethod == IntPtr.Zero)
+                {
+                    status = "InitCookingRecipeDetail unavailable.";
+                    return false;
+                }
+
+                int recipeArg = recipeId;
+                IntPtr initExc = IntPtr.Zero;
+                IntPtr* initArgs = stackalloc IntPtr[1];
+                initArgs[0] = (IntPtr)(&recipeArg);
+                auraMonoRuntimeInvoke(initDetailMethod, cookingSystemObj, (IntPtr)initArgs, ref initExc);
+                if (initExc != IntPtr.Zero)
+                {
+                    status = "Recipe detail unavailable.";
                     return false;
                 }
 

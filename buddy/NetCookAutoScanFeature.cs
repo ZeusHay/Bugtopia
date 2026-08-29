@@ -82,6 +82,7 @@ namespace HeartopiaMod
                 + (this.netCookAutoScanAddedLast > 0
                     ? (", +" + this.netCookAutoScanAddedLast.ToString(CultureInfo.InvariantCulture))
                     : string.Empty)
+                + (this.IsWorldObjectCacheDirty() ? ", world changed" : ", world idle")
                 + ".";
         }
 
@@ -94,7 +95,7 @@ namespace HeartopiaMod
             }
 
             // Never while the cook loop owns the target list.
-            if (this.netCookEnabled || this.netCookCaptureInProgress)
+            if (this.netCookEnabled || this.netCookCaptureInProgress || this.netCookCaptureCoroutine != null)
             {
                 return;
             }
@@ -113,6 +114,21 @@ namespace HeartopiaMod
                 return;
             }
 
+            // The lifecycle edges tell us whether anything spawned or despawned since the last
+            // sweep. Nothing changed means the previous result is still the answer, so the interval
+            // passes without paying for a scan. This is what turns a fixed 10 s poll into something
+            // that only works when the world actually moved.
+            //
+            // The first sweep always runs: the flag starts dirty, and a session that somehow saw no
+            // edges would otherwise never scan at all.
+            bool worldChanged = this.IsWorldObjectCacheDirty();
+            if (!worldChanged && this.netCookAutoScanLastAt > 0f)
+            {
+                this.nextNetCookAutoScanAt = now + NetCookAutoScanIntervalSeconds;
+                return;
+            }
+
+            this.ClearWorldObjectCacheDirty();
             this.nextNetCookAutoScanAt = now + NetCookAutoScanIntervalSeconds;
             this.netCookAutoScanCoroutine = ModCoroutines.Start(this.NetCookAutoScanRoutine());
         }
@@ -130,7 +146,8 @@ namespace HeartopiaMod
             bool ok = false;
             try
             {
-                ok = this.TryResolveNetCookContextsFromCookBuildComponents(discovered, out status);
+                // registerTargets:false — see the header. Discovery must not write the registry.
+                ok = this.TryResolveNetCookContextsFromCookBuildComponents(discovered, false, out status);
             }
             catch (Exception ex)
             {
@@ -170,6 +187,19 @@ namespace HeartopiaMod
                     present.Add(existing.CookerNetId + ":" + existing.LevelObjectNetId);
                 }
             }
+
+            // Capture Own is a user setting about WHOSE stoves may be used; an automatic scan that
+            // ignored it would quietly cook on a neighbour's stoves, which is exactly what that
+            // toggle exists to prevent.
+            string ownStatus = string.Empty;
+            if (this.netCookCaptureOwnOnly && !this.ApplyNetCookCaptureOwnFilter(discovered, ref ownStatus))
+            {
+                return 0;
+            }
+
+            // Two stoves can share a level object; the repo has a dedicated pass for that and the
+            // pair key alone does not catch it.
+            this.RemoveNetCookDuplicateLevelObjectTargets(discovered);
 
             int added = 0;
             for (int i = 0; i < discovered.Count; i++)

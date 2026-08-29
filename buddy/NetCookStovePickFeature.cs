@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -37,6 +37,7 @@ namespace HeartopiaMod
     {
         private readonly HashSet<uint> netCookExcludedCookerNetIds = new HashSet<uint>();
         private uint netCookHoverCookerNetId = 0U;
+        private readonly HashSet<uint> netCookStoveExclusionScratch = new HashSet<uint>();
         private bool netCookStovePickPrevMouseDown = false;
         private float nextNetCookHoverScanAt = 0f;
 
@@ -48,14 +49,110 @@ namespace HeartopiaMod
         // purpose: the anchor is the stove's origin, not its visual centre.
         private const float NetCookHoverScreenRadiusPixels = 64f;
 
+        // Called when the Mass Cook tab stops being visible. Cheap and idempotent: the common case
+        // is no hover to clear, which costs one comparison.
+        internal void ClearNetCookStoveHover()
+        {
+            this.netCookStovePickPrevMouseDown = false;
+            if (this.netCookHoverCookerNetId == 0U)
+            {
+                return;
+            }
+
+            this.netCookHoverCookerNetId = 0U;
+            this.SyncNetCookCaptureDebugEsp(false);
+        }
+
         internal bool IsNetCookTargetExcluded(uint cookerNetId)
         {
             return cookerNetId != 0U && this.netCookExcludedCookerNetIds.Contains(cookerNetId);
         }
 
+        // Counts only exclusions that still refer to a captured stove.
+        //
+        // The set is keyed by netId and nothing removed entries when the captured list shrank, so a
+        // Reset Capture (or a world change, which reassigns every netId) left stale ids behind and
+        // "captured minus excluded" could go negative. Pruning against the live list is what makes
+        // the count honest; doing it here keeps every caller correct without a separate hook.
         internal int GetNetCookExcludedCount()
         {
+            if (this.netCookExcludedCookerNetIds.Count == 0)
+            {
+                return 0;
+            }
+
+            this.netCookStoveExclusionScratch.Clear();
+            for (int i = 0; i < this.netCookTargets.Count; i++)
+            {
+                NetCookTargetContext target = this.netCookTargets[i];
+                if (target != null && target.CookerNetId != 0U
+                    && this.netCookExcludedCookerNetIds.Contains(target.CookerNetId))
+                {
+                    this.netCookStoveExclusionScratch.Add(target.CookerNetId);
+                }
+            }
+
+            if (this.netCookStoveExclusionScratch.Count != this.netCookExcludedCookerNetIds.Count)
+            {
+                this.netCookExcludedCookerNetIds.Clear();
+                foreach (uint id in this.netCookStoveExclusionScratch)
+                {
+                    this.netCookExcludedCookerNetIds.Add(id);
+                }
+            }
+
             return this.netCookExcludedCookerNetIds.Count;
+        }
+
+        // Excludes every captured stove, so the set starts empty and the player opts stoves IN by
+        // clicking them. The opposite of the default, and the reason a "select all" exists.
+        internal void ExcludeAllNetCookStoves()
+        {
+            for (int i = 0; i < this.netCookTargets.Count; i++)
+            {
+                NetCookTargetContext target = this.netCookTargets[i];
+                if (target != null && target.CookerNetId != 0U)
+                {
+                    this.netCookExcludedCookerNetIds.Add(target.CookerNetId);
+                }
+            }
+
+            this.SyncNetCookCaptureDebugEsp();
+        }
+
+        // Everything within radiusMeters of the player becomes active; the rest stays excluded.
+        // This is the multi-select: pointing at forty stoves one by one is not a workflow.
+        internal int SelectNetCookStovesNear(float radiusMeters)
+        {
+            Vector3 origin;
+            if (!this.TryGetNetCookScanOrigin(out origin, out _))
+            {
+                return 0;
+            }
+
+            float sqrLimit = radiusMeters * radiusMeters;
+            int selected = 0;
+            for (int i = 0; i < this.netCookTargets.Count; i++)
+            {
+                NetCookTargetContext target = this.netCookTargets[i];
+                if (target == null || target.CookerNetId == 0U || !target.HasWorldPosition)
+                {
+                    continue;
+                }
+
+                if ((target.WorldPosition - origin).sqrMagnitude <= sqrLimit)
+                {
+                    this.netCookExcludedCookerNetIds.Remove(target.CookerNetId);
+                    selected++;
+                }
+                else
+                {
+                    this.netCookExcludedCookerNetIds.Add(target.CookerNetId);
+                }
+            }
+
+            this.SyncNetCookCaptureDebugEsp(false);
+            return selected;
         }
 
         internal void ClearNetCookStoveExclusions()
@@ -80,9 +177,12 @@ namespace HeartopiaMod
                 if (this.netCookHoverCookerNetId != 0U)
                 {
                     this.netCookHoverCookerNetId = 0U;
-                    this.SyncNetCookCaptureDebugEsp();
+                    this.SyncNetCookCaptureDebugEsp(false);
                 }
 
+                // Keep the edge detector in sync while disabled, or a button held across the
+                // transition reads as a fresh click the moment picking comes back on.
+                this.netCookStovePickPrevMouseDown = false;
                 return;
             }
 
@@ -94,10 +194,10 @@ namespace HeartopiaMod
                 if (hover != this.netCookHoverCookerNetId)
                 {
                     this.netCookHoverCookerNetId = hover;
-                    // Only the two affected markers change, but the ESP has no per-entry update
-                    // path, and a rebuild here is cheap: positions are cached, so this is a
-                    // dictionary refill, not a round of AuraMono invokes.
-                    this.SyncNetCookCaptureDebugEsp();
+                    // Redraw only. Re-resolving here would fire one AuraMono invoke per stove every
+                    // time the cursor crosses a marker, which at 20 Hz over a dense cluster is a
+                    // continuous stream of native calls and boxed Vector3s.
+                    this.SyncNetCookCaptureDebugEsp(false);
                 }
             }
 
@@ -136,7 +236,7 @@ namespace HeartopiaMod
             int active = this.netCookTargets.Count - this.netCookExcludedCookerNetIds.Count;
             this.netCookStatus = "Stoves: " + active.ToString(CultureInfo.InvariantCulture)
                 + " of " + this.netCookTargets.Count.ToString(CultureInfo.InvariantCulture) + " active.";
-            this.SyncNetCookCaptureDebugEsp();
+            this.SyncNetCookCaptureDebugEsp(false);
         }
 
         // Nearest captured stove to the cursor, in screen space. Returns 0 when the cursor is not

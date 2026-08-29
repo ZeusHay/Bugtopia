@@ -179,6 +179,8 @@ namespace HeartopiaMod
             public Toggle AutoScanToggle;
             public Toggle StoveMarkersToggle;
             public Toggle StovePickToggle;
+            public GameObject SelectNearButton;
+            public GameObject SelectNoneButton;
             public readonly List<Image> SlotButtonIcons = new List<Image>();
             public readonly List<int> SlotButtonIconTexIds = new List<int>();
             public readonly List<GameObject> SlotButtons = new List<GameObject>();
@@ -248,9 +250,9 @@ namespace HeartopiaMod
         // Top of the tab, in order: Reset (50), Clean Up (100), the status card moved up from
         // the bottom (150), then the toggles, then the conditional block. Ten toggles now, so the
         // stack is expressed in terms of a base and a step instead of ten literals.
-        private const float UguiMassCookStatusCardY = 150f;
+        private const float UguiMassCookStatusCardY = 174f;
         private const float UguiMassCookStatusCardH = 118f;
-        private const float UguiMassCookTogglesTopY = 284f;
+        private const float UguiMassCookTogglesTopY = 308f;
         private const float UguiMassCookToggleStep = 38f;
         private const int UguiMassCookToggleCount = 10;
         private const float UguiMassCookConditionalTopY =
@@ -273,7 +275,9 @@ namespace HeartopiaMod
         private const float UguiMassCookSlotButtonW = 34f;
         private const float UguiMassCookSlotButtonH = 26f;
         private const float UguiMassCookRecipeGridTop = 72f;
-        private const int UguiMassCookMaxSlotButtons = 12;
+        // Eight fits the row before the Back button's column; recipes with more slots than this
+        // are picked through the ones shown. Twelve overlapped Back from index 9 on.
+        private const int UguiMassCookMaxSlotButtons = 8;
 
         // ----------------------------------------------------------------------------------------
         // Live layout signature — branch, dropdown-open, measured assist-card height (all three
@@ -380,9 +384,17 @@ namespace HeartopiaMod
             PlaceUguiTopLeft(handle.ResetButtonDanger, rowX, 50f, rowW, 36f);
 
             // -------- Clean Up Finished Food (:126-133) --------
+            handle.SelectNearButton = this.CreateUguiSecondaryButton(scrollContent, "SelectNearButton",
+                this.L("Select Nearby"), new System.Action(this.OnUguiFeaturesMassCookSelectNearClicked));
+            PlaceUguiTopLeft(handle.SelectNearButton, rowX, 96f, halfW, 30f);
+
+            handle.SelectNoneButton = this.CreateUguiSecondaryButton(scrollContent, "SelectNoneButton",
+                this.L("Select None"), new System.Action(this.OnUguiFeaturesMassCookSelectNoneClicked));
+            PlaceUguiTopLeft(handle.SelectNoneButton, rowX + halfW + 10f, 96f, halfW, 30f);
+
             handle.CleanupButton = this.CreateUguiPrimaryButton(scrollContent, "CleanupButton",
                 this.L("Clean Up Finished Food"), new System.Action(this.OnUguiFeaturesMassCookCleanupClicked));
-            PlaceUguiTopLeft(handle.CleanupButton, rowX, 100f, rowW, 36f);
+            PlaceUguiTopLeft(handle.CleanupButton, rowX, 134f, rowW, 32f);
 
             // -------- The five toggles (:135-208) — DrawSwitchToggle localizes, so L() here --------
             handle.MiniGameOnlyToggle = this.CreateUguiCheckbox(scrollContent, "MiniGameOnlyToggle",
@@ -1052,12 +1064,14 @@ namespace HeartopiaMod
                 return this.netCookSlotCandidateEntries;
             }
 
-            if (!this.TryListNetCookSlotCandidates(this.netCookSlotPickerIndex, this.netCookSlotCandidateBuffer, out _))
+            if (!this.TryListNetCookSlotCandidates(this.netCookRecipeId, this.netCookSlotPickerIndex, this.netCookSlotCandidateBuffer, out _))
             {
                 return this.netCookSlotCandidateEntries;
             }
 
-            string search = (this.netCookRecipeSearchText ?? string.Empty).Trim();
+            // The recipe search box filters recipes. Reusing its text here would hide ingredients
+            // for a word the player typed to find a dish.
+            string search = string.Empty;
             for (int i = 0; i < this.netCookSlotCandidateBuffer.Count; i++)
             {
                 NetCookSlotCandidate c = this.netCookSlotCandidateBuffer[i];
@@ -1218,6 +1232,9 @@ namespace HeartopiaMod
             if (handle == null || handle.Root == null || handle.ErrorCount >= 3
                 || !this.IsUguiShellFeaturesSubTabActive(UguiShellFeaturesMassCookSubIndex))
             {
+                // Leaving the tab has to clear the hover, or the white marker stays stuck on
+                // whichever stove the cursor happened to be over when the tab changed.
+                this.ClearNetCookStoveHover();
                 return;
             }
 
@@ -1605,6 +1622,20 @@ namespace HeartopiaMod
                 this.SyncUguiFeaturesMassCookRecipeRows(handle);
                 this.SyncUguiFeaturesMassCookSlotRow(handle);
             }
+        }
+
+        // Radius mirrors the capture scan radius: "nearby" should mean the same thing in both
+        // places, rather than introducing a second number the user has to learn.
+        private void OnUguiFeaturesMassCookSelectNearClicked()
+        {
+            int selected = this.SelectNetCookStovesNear(Mathf.Max(4f, this.netCookScanRadiusMeters));
+            this.netCookStatus = "Selected " + selected + " nearby stove(s).";
+        }
+
+        private void OnUguiFeaturesMassCookSelectNoneClicked()
+        {
+            this.ExcludeAllNetCookStoves();
+            this.netCookStatus = "All stoves excluded. Click stoves to add them.";
         }
 
         private void OnUguiFeaturesMassCookAutoScanToggled(bool value)

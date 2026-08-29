@@ -3530,7 +3530,18 @@ namespace HeartopiaMod
         //   under the cursor : white, always labelled
         //   excluded         : dim grey, no label
         //   included         : amber, labelled while the set is small
+        // resolvePositions:false redraws from the positions already on the targets. Stoves do not
+        // move, so the expensive resolve belongs to capture and merge, not to a cursor moving.
+        //
+        // Passing requireResolvedPosition:false to TryRefreshNetCookTargetWorldPosition is NOT
+        // enough: that method runs the resolve first and only consults the flag afterwards, so the
+        // work happens either way. The cached read has to bypass it entirely.
         private void SyncNetCookCaptureDebugEsp()
+        {
+            this.SyncNetCookCaptureDebugEsp(true);
+        }
+
+        private void SyncNetCookCaptureDebugEsp(bool resolvePositions)
         {
             HeartopiaComplete.DebugEspClearGroup("mass-cook-capture");
             if (!this.netCookShowStoveMarkers)
@@ -3545,7 +3556,14 @@ namespace HeartopiaMod
             for (int i = 0; i < this.netCookTargets.Count; i++)
             {
                 NetCookTargetContext debugTarget = this.netCookTargets[i];
-                if (!this.TryRefreshNetCookTargetWorldPosition(debugTarget, true))
+                if (resolvePositions)
+                {
+                    if (!this.TryRefreshNetCookTargetWorldPosition(debugTarget, true))
+                    {
+                        continue;
+                    }
+                }
+                else if (!debugTarget.HasWorldPosition)
                 {
                     continue;
                 }
@@ -6438,7 +6456,16 @@ namespace HeartopiaMod
             return true;
         }
 
+        // registerTargets:false discovers without writing netCookRegisteredTargets. The registry is
+        // append-only until Reset Capture, so an automatic writer would turn "Remember Stoves" into
+        // every stove in every town visited this session, restored at any distance on the next
+        // start. Manual capture still registers: that acquisition is deliberate.
         private bool TryResolveNetCookContextsFromCookBuildComponents(List<NetCookTargetContext> targets, out string status)
+        {
+            return this.TryResolveNetCookContextsFromCookBuildComponents(targets, true, out status);
+        }
+
+        private bool TryResolveNetCookContextsFromCookBuildComponents(List<NetCookTargetContext> targets, bool registerTargets, out string status)
         {
             status = "Cook-build component registry unavailable.";
             if (targets == null)
@@ -6687,7 +6714,10 @@ namespace HeartopiaMod
                 this.RemoveNetCookDuplicateLevelObjectTargets(targets);
                 this.SortNetCookTargetsByDistanceFromScanOrigin(targets);
                 this.TrimNetCookTargetsToClosest(targets, "stove(s)");
-                this.RegisterNetCookTargets(targets);
+                if (registerTargets)
+                {
+                    this.RegisterNetCookTargets(targets);
+                }
                 status = "Captured " + targets.Count + " stove(s) from cook-build registry within " + maxScanDistance.ToString("F0") + "m.";
                 this.NetCookLog("Cook-build registry scan entities=" + inspectedEntities + " cookBuilds=" + inspectedCookBuilds + " burners=" + inspectedBurners + " selectedStatic=" + desiredCookerStaticId + " selectedType=" + desiredCookerType + ".");
                 this.NetCookLog(status);

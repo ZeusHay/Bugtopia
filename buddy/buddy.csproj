@@ -486,6 +486,7 @@
     <Compile Include="NetCookSlotPrefsFeature.cs" />
     <Compile Include="NetCookStovePickFeature.cs" />
     <Compile Include="NetCookAutoScanFeature.cs" />
+    <Compile Include="WorldObjectCacheFeature.cs" />
     <Compile Include="MelonLoaderPlugin.cs" />
     <Compile Include="MelonSceneHookCleanup.cs" />
     <Compile Include="ClassInjectorHookTrimFeature.cs" />

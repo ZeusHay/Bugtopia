@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -372,6 +372,11 @@ namespace HeartopiaMod
 
             this.worldReadyBuiltInWarmupsRegistered = true;
             this.RegisterWorldReadyCallback("BuiltInWarmups", this.OnWorldReadyRearmWarmups);
+
+            // World-object cache lifecycle edges. Registering here rather than from a per-frame
+            // path is the rule this file exists to enforce, and the hooks must be re-armed per
+            // world because the detour engine is rebuilt with the scene.
+            this.RegisterWorldReadyCallback("WorldObjectCacheHooks", this.OnWorldReadyInstallWorldObjectCache);
 
             // Diagnostic only: reports whether the two ClassInjector hooks that look like dead code
             // really are (InjectionGateCanary.cs). Counts only ever grow, so one sample per world

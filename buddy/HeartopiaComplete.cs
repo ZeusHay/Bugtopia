@@ -4473,6 +4473,8 @@ namespace HeartopiaMod
         private bool netCookStovePickEnabled = false;
         // Periodic stove discovery, replacing the Capture button.
         private bool netCookAutoScanEnabled = false;
+        private bool worldObjectHooksInstalled = false;
+        private int worldObjectHooksInstalledEpoch = -1;
         // Hide recipes the current stock cannot cover.
         private bool netCookCookableOnly = false;
         // -1 = the grid shows recipes. >= 0 = it shows the candidate items for that slot.
