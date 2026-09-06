@@ -397,6 +397,10 @@ namespace HeartopiaMod
                     {
                         auraMonoWorldEpoch++;
                         ModLogger.Msg("[AuraMono] Active scene changed — world epoch -> " + auraMonoWorldEpoch + " (cached object pointers will re-resolve).");
+                        // A landed hop is just a world change; so is any other town switch. Re-arm
+                        // the settle window either way, or the fresh town gets judged before its
+                        // waypoint rotation has run once.
+                        try { this.NoteFarmTownHopWorldChanged(); } catch { }
                     }
                 }
             }

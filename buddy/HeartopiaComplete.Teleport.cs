@@ -182,38 +182,6 @@ namespace HeartopiaMod
             return this.npcTeleportPreferredNames ?? Array.Empty<string>();
         }
 
-        private bool TryGetNpcTeleportPosition(object npcComponent, out Vector3 position)
-        {
-            position = Vector3.zero;
-            object obj;
-            if (this.TryGetObjectMember(npcComponent, "position", out obj) && obj is Vector3)
-            {
-                position = (Vector3)obj;
-                return true;
-            }
-            object obj2;
-            if (this.TryGetObjectMember(npcComponent, "entity", out obj2))
-            {
-                object obj3;
-                if (this.TryGetObjectMember(obj2, "position", out obj3) && obj3 is Vector3)
-                {
-                    position = (Vector3)obj3;
-                    return true;
-                }
-                object obj4;
-                if (this.TryGetObjectMember(obj2, "transform", out obj4) && this.TryExtractHomePosition(obj4, out position))
-                {
-                    return true;
-                }
-            }
-            object obj5;
-            if (this.TryGetObjectMember(npcComponent, "transform", out obj5) && this.TryExtractHomePosition(obj5, out position))
-            {
-                return true;
-            }
-            return false;
-        }
-
         private void AddOrUpdateNpcTeleportEntry(List<KeyValuePair<string, Vector3>> entries, Dictionary<string, int> indexByName, string rawName, Vector3 position)
         {
             if (string.IsNullOrWhiteSpace(rawName))
@@ -613,8 +581,7 @@ namespace HeartopiaMod
         private IntPtr npcSceneLevelIdField = IntPtr.Zero;
         private IntPtr npcSceneDataCenterVtable = IntPtr.Zero;
         private string npcTeleportMonoDiag = "not attempted";
-        private string npcTeleportUnityScanDiag = "not attempted";
-        private bool npcUnityScanUnavailableLogged;
+        private string npcTeleportWorldCacheDiag = "not attempted";
         private readonly HashSet<string> npcTeleportLoggedErrors = new HashSet<string>(StringComparer.Ordinal);
 
         // Unconditional error reporter for NPC-teleport infrastructure failures — NOT gated by
@@ -884,67 +851,6 @@ namespace HeartopiaMod
             return false;
         }
 
-        private bool TryResolveNpcStaticIdFromComponent(object npcComponent, out int staticId)
-        {
-            staticId = 0;
-            if (npcComponent == null)
-            {
-                return false;
-            }
-
-            if (this.TryReadNpcTeleportIntMember(npcComponent, out staticId, "staticId", "StaticId", "_staticId", "npcId", "NpcId", "id", "Id") && staticId > 0)
-            {
-                return true;
-            }
-
-            try
-            {
-                object componentData;
-                if ((this.TryGetObjectMember(npcComponent, "ComponentData", out componentData) || this.TryInvokeZeroArgMember(npcComponent, out componentData, "get_ComponentData")) && componentData != null)
-                {
-                    return this.TryReadNpcTeleportIntMember(componentData, out staticId, "staticId", "StaticId", "npcId", "NpcId", "id", "Id") && staticId > 0;
-                }
-            }
-            catch
-            {
-            }
-
-            return false;
-        }
-
-        private bool TryResolveNpcNameFromComponent(object npcComponent, out string npcName)
-        {
-            npcName = string.Empty;
-            if (npcComponent == null)
-            {
-                return false;
-            }
-
-            if (this.TryReadNpcTeleportStringMember(npcComponent, out npcName, "npcName", "NpcName", "displayName", "DisplayName", "name", "Name") && !string.IsNullOrWhiteSpace(npcName))
-            {
-                return true;
-            }
-
-            try
-            {
-                object value;
-                if (this.TryInvokeZeroArgMember(npcComponent, out value, "get_npcName", "GetNpcName", "get_Name", "GetName") && value != null)
-                {
-                    string text = value.ToString();
-                    if (!string.IsNullOrWhiteSpace(text))
-                    {
-                        npcName = text.Trim();
-                        return true;
-                    }
-                }
-            }
-            catch
-            {
-            }
-
-            return false;
-        }
-
         private string ResolvePreferredNpcTeleportLabel(string liveNpcName)
         {
             foreach (string preferredName in this.GetNpcTeleportPreferredNames())
@@ -964,147 +870,133 @@ namespace HeartopiaMod
             return liveNpcName;
         }
 
-        private int PopulateLiveNpcEntriesFromUnityObjects(List<KeyValuePair<string, Vector3>> entries, Dictionary<string, int> indexByName)
+        // NPCs come straight out of the game's own registry. NpcComponent is an EntityComponent
+        // (NpcComponent -> BaseActorComponent -> ViewComponent -> EntityComponent), never a
+        // UnityEngine.Object, so the FindObjectsOfType scan that used to live here could not have
+        // worked on any build: the interop folder ships no XDT* assembly, so Il2CppType.GetType
+        // returned null and the whole path logged "scan off" forever.
+        //
+        // EntityWorld.GetComponentSystem(typeof(NpcComponent)) hands back the ComponentSystem whose
+        // _components : Dictionary<uint, EntityComponent> the game maintains on every add and
+        // remove. Nothing here scans the scene and nothing is copied.
+        //
+        // BY CLASS, NOT BY NAME. The first cut of this went through TryGetWorldObjects, which
+        // resolves the type with Type.GetType(assemblyQualifiedName) inside the embedded Mono
+        // domain. Measured in the running game: that returned null for every candidate token and the
+        // reader reported "registry unavailable" forever, while the map-spot half kept the list
+        // populated — so the panel looked fine and the live half was simply dead.
+        //
+        // TryResolveAuraMonoClassAnySpelling sweeps every loaded image for the class instead of
+        // trusting an assembly token, and TryGetWorldObjectsByClass turns that class into the
+        // System.Type GetComponentSystem wants via mono_class_get_type. It is the same route the
+        // shared component primitive already uses for every other feature.
+        private const string NpcTeleportComponentTypeName =
+            "XDTLevelAndEntity.Gameplay.Component.Npc.NpcComponent";
+
+        private IntPtr npcTeleportComponentClass = IntPtr.Zero;
+        private int npcTeleportComponentClassEpoch = -1;
+
+        private int PopulateLiveNpcEntriesFromWorldCache(
+            List<KeyValuePair<string, Vector3>> entries, Dictionary<string, int> indexByName)
         {
+            List<IntPtr> components = new List<IntPtr>(64);
+            List<uint> pins = new List<uint>(64);
             int liveMatches = 0;
-            List<string> samples = new List<string>();
 
             try
             {
-                Il2CppType il2CppType = this.TryGetNpcTeleportIl2CppType(
-                    "XDTLevelAndEntity.Gameplay.Component.Npc.NpcComponent",
-                    "XDTLevelAndEntity.GamePlay.Component.Npc.NpcComponent",
-                    "XDTLevelAndEntity.Gameplay.Component.InternalNpc.InternalNpcComponent",
-                    "XDTLevelAndEntity.GamePlay.Component.InternalNpc.InternalNpcComponent",
-                    "NpcComponent");
-                if (il2CppType == null)
+                // The class pointer is stable for the life of the image; the epoch guards a reload.
+                if (this.npcTeleportComponentClassEpoch != auraMonoWorldEpoch)
                 {
-                    // Known post-2026-07-09 condition: NpcComponent is Mono-side and no longer
-                    // IL2CPP-visible, so this secondary scan cannot run. The map-spot Mono path
-                    // is the primary position source — informational, not an error.
-                    this.npcTeleportUnityScanDiag = "NpcComponent not IL2CPP-visible (scan off)";
-                    if (!this.npcUnityScanUnavailableLogged)
-                    {
-                        this.npcUnityScanUnavailableLogged = true;
-                        ModLogger.Msg("[NpcTeleport] Unity NPC scan unavailable on this build (NpcComponent not IL2CPP-visible) — using the map-spot path only");
-                    }
+                    this.npcTeleportComponentClass = IntPtr.Zero;
+                    this.npcTeleportComponentClassEpoch = auraMonoWorldEpoch;
+                }
+
+                if (this.npcTeleportComponentClass == IntPtr.Zero
+                    && this.TryResolveAuraMonoClassAnySpelling(NpcTeleportComponentTypeName, out IntPtr npcClass, out _))
+                {
+                    this.npcTeleportComponentClass = npcClass;
+                }
+
+                if (this.npcTeleportComponentClass == IntPtr.Zero)
+                {
+                    this.npcTeleportWorldCacheDiag = "NpcComponent unresolved in every loaded image";
                     return 0;
                 }
 
-                UnityObject[] objects = Object.FindObjectsOfType(il2CppType);
-                if (objects == null || objects.Length == 0)
+                if (!this.TryGetWorldObjectsByClass(this.npcTeleportComponentClass, components, pins))
                 {
-                    // Legit when no NPC is streamed near the player — a miss, not an error.
-                    this.npcTeleportUnityScanDiag = "0 NpcComponent objects in scene";
-                    this.LogNpcTeleportDebug("Unity NPC scan: found 0 NpcComponent objects");
+                    // False here is "nothing to read": either no NPC is streamed, or AuraMono is
+                    // down. It is NOT "no such type" — the class already resolved above.
+                    this.npcTeleportWorldCacheDiag = "registry empty (no NPC streamed)";
                     return 0;
                 }
 
-                foreach (UnityObject unityObject in objects)
+                int seen = components.Count;
+
+                for (int i = 0; i < components.Count; i++)
                 {
-                    if (unityObject == null)
+                    IntPtr npcObj = components[i];
+                    if (npcObj == IntPtr.Zero)
                     {
                         continue;
                     }
 
-                    object npcComponent = unityObject;
-                    int staticId = 0;
-                    this.TryResolveNpcStaticIdFromComponent(npcComponent, out staticId);
-
+                    // Entity.position returns Vector3.zero when transformComponent or its hierarchy
+                    // is null, i.e. a component registered before its view was placed. Zero would
+                    // warp the player to the world origin, so it is a miss, not a position.
                     Vector3 position;
-                    if (!this.TryGetNpcTeleportPosition(npcComponent, out position) || position == Vector3.zero)
+                    if (!this.TryGetMonoVector3Member(npcObj, "position", out position)
+                        || position == Vector3.zero)
                     {
-                        if (staticId > 0 && samples.Count < 5)
-                        {
-                            samples.Add("staticId=" + staticId + ":no-pos");
-                        }
                         continue;
                     }
 
-                    string liveName;
-                    if (!this.TryResolveNpcNameFromComponent(npcComponent, out liveName))
+                    // staticId keys the table map the mod already built, and costs one invoke.
+                    // npcName runs TableData.GetNpc(staticId).name, so it is only worth paying for
+                    // when the id resolves to no known label.
+                    string label = null;
+                    int staticId;
+                    string tableName;
+                    if (this.TryGetMonoInt32Member(npcObj, "staticId", out staticId) && staticId > 0
+                        && this.cachedNpcTeleportIdNames != null
+                        && this.cachedNpcTeleportIdNames.TryGetValue(staticId, out tableName)
+                        && !string.IsNullOrWhiteSpace(tableName))
                     {
-                        if (staticId > 0 && samples.Count < 5)
-                        {
-                            samples.Add("staticId=" + staticId + ":no-name");
-                        }
-                        continue;
+                        label = this.ResolvePreferredNpcTeleportLabel(tableName);
                     }
 
-                    string label = this.ResolvePreferredNpcTeleportLabel(liveName);
+                    if (string.IsNullOrWhiteSpace(label))
+                    {
+                        string liveName;
+                        if (!this.TryGetMonoStringMember(npcObj, "npcName", out liveName)
+                            || string.IsNullOrWhiteSpace(liveName))
+                        {
+                            continue;
+                        }
+
+                        label = this.ResolvePreferredNpcTeleportLabel(liveName);
+                    }
+
                     this.AddOrUpdateNpcTeleportEntry(entries, indexByName, label, position);
                     liveMatches++;
-
-                    if (samples.Count < 5)
-                    {
-                        samples.Add(label + (staticId > 0 ? ("#" + staticId) : string.Empty));
-                    }
                 }
 
-                this.npcTeleportUnityScanDiag = "objects=" + objects.Length + " matched=" + liveMatches;
-                this.LogNpcTeleportDebug("Unity NPC scan: objects=" + objects.Length + " liveMatches=" + liveMatches + (samples.Count > 0 ? " samples=" + string.Join(", ", samples) : string.Empty));
+                this.npcTeleportWorldCacheDiag = "registry=" + seen + " placed=" + liveMatches;
             }
             catch (Exception ex)
             {
-                this.npcTeleportUnityScanDiag = "exception: " + ex.Message;
-                this.NpcTeleportError("Unity NPC scan exception: " + ex.Message);
+                this.npcTeleportWorldCacheDiag = "exception: " + ex.Message;
+                this.NpcTeleportError("registry NPC read exception: " + ex.Message);
+            }
+            finally
+            {
+                FreeAuraMonoPins(pins);
             }
 
             return liveMatches;
         }
 
-        private Il2CppType TryGetNpcTeleportIl2CppType(params string[] typeNames)
-        {
-            if (typeNames == null)
-            {
-                return null;
-            }
-
-            string[] assemblies = new string[]
-            {
-                "XDTLevelAndEntity",
-                "XDTLevelAndEntity.dll",
-                "Assembly-CSharp",
-                "Assembly-CSharp.dll"
-            };
-
-            foreach (string typeName in typeNames)
-            {
-                if (string.IsNullOrWhiteSpace(typeName))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    Il2CppType direct = Il2CppType.GetType(typeName);
-                    if (direct != null)
-                    {
-                        return direct;
-                    }
-                }
-                catch
-                {
-                }
-
-                foreach (string assemblyName in assemblies)
-                {
-                    try
-                    {
-                        Il2CppType qualified = Il2CppType.GetType(typeName + ", " + assemblyName);
-                        if (qualified != null)
-                        {
-                            return qualified;
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
-
-            return null;
-        }
 
         private List<KeyValuePair<string, Vector3>> GetTeleportNpcEntries(bool forceRefresh = false)
         {
@@ -1131,12 +1023,21 @@ namespace HeartopiaMod
             List<KeyValuePair<string, Vector3>> list = new List<KeyValuePair<string, Vector3>>();
             Dictionary<string, int> dictionary = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             this.npcTeleportMonoDiag = "not attempted";
-            this.npcTeleportUnityScanDiag = "not attempted";
-            int liveMatches = this.PopulateLiveNpcEntriesFromUnityObjects(list, dictionary);
+            this.npcTeleportWorldCacheDiag = "not attempted";
+
+            // ORDER IS LOAD-BEARING, twice over.
+            //
+            // 1. The table map comes first because the registry reader turns a live staticId into a
+            //    label through cachedNpcTeleportIdNames, and only GetNpcTeleportIdMap fills it.
+            // 2. The registry read comes LAST because AddOrUpdateNpcTeleportEntry overwrites an
+            //    existing key: whoever runs last wins. The map spot is where an NPC is SUPPOSED to
+            //    be and is the only answer for the table NPCs the client never streamed; the
+            //    registry is where it actually IS. Live has to overwrite the spot, not the reverse.
             Dictionary<string, int> npcTeleportIdMap = this.GetNpcTeleportIdMap();
             this.LogNpcTeleportDebug("GetTeleportNpcEntries: idMapCount=" + npcTeleportIdMap.Count + " cacheReady=" + this.npcTeleportIdCacheReady + " resolveStatus=" + this.npcTeleportIdResolveStatus);
             List<KeyValuePair<string, int>> npcCandidates = this.GetNpcTeleportCandidates(npcTeleportIdMap);
             int resolvedIds = 0;
+            int spotMatches = 0;
             int totalTargets = npcCandidates.Count;
             foreach (KeyValuePair<string, int> npcCandidate in npcCandidates)
             {
@@ -1149,24 +1050,27 @@ namespace HeartopiaMod
                 if (this.TryGetLiveNpcPositionById(npcCandidate.Value, out vector) || this.TryGetLiveNpcPositionByIdMono(npcCandidate.Value, out vector))
                 {
                     this.AddOrUpdateNpcTeleportEntry(list, dictionary, npcCandidate.Key, vector);
-                    liveMatches = Math.Max(liveMatches, list.Count);
+                    spotMatches++;
                 }
             }
 
+            int liveMatches = this.PopulateLiveNpcEntriesFromWorldCache(list, dictionary);
+
             this.cachedNpcTeleportEntries = list;
-            this.npcTeleportStatus = (liveMatches > 0)
-                ? string.Format("Live NPCs: {0}/{1}", liveMatches, totalTargets)
+            this.npcTeleportStatus = (list.Count > 0)
+                ? string.Format("NPCs: {0}/{1} ({2} live)", list.Count, totalTargets, liveMatches)
                 : (resolvedIds > 0
-                    ? string.Format("No live NPC positions found ({0}/{1} ids resolved)", resolvedIds, totalTargets)
+                    ? string.Format("No NPC positions found ({0}/{1} ids resolved)", resolvedIds, totalTargets)
                     : ("No NPC ids resolved" + (string.IsNullOrEmpty(this.npcTeleportIdResolveStatus) ? string.Empty : (" [" + this.npcTeleportIdResolveStatus + "]"))));
             // Refresh is user-triggered (button click), so one unconditional summary line per
             // refresh keeps empty results diagnosable without the NpcTeleportDebugLogsEnabled build.
-            ModLogger.Msg("[NpcTeleport] refresh: live=" + liveMatches + "/" + totalTargets
+            ModLogger.Msg("[NpcTeleport] refresh: entries=" + list.Count + "/" + totalTargets
+                + " spots=" + spotMatches + " live=" + liveMatches
                 + " idsResolved=" + resolvedIds
-                + " unityScan=[" + this.npcTeleportUnityScanDiag + "]"
+                + " registry=[" + this.npcTeleportWorldCacheDiag + "]"
                 + " monoPath=[" + this.npcTeleportMonoDiag + "]"
                 + (string.IsNullOrEmpty(this.npcTeleportIdResolveStatus) ? string.Empty : " idResolve=[" + this.npcTeleportIdResolveStatus + "]"));
-            this.LogNpcTeleportDebug("GetTeleportNpcEntries: built entries count=" + list.Count + " resolvedIds=" + resolvedIds + " liveMatches=" + liveMatches + " status=" + this.npcTeleportStatus);
+            this.LogNpcTeleportDebug("GetTeleportNpcEntries: built entries count=" + list.Count + " resolvedIds=" + resolvedIds + " spots=" + spotMatches + " live=" + liveMatches + " status=" + this.npcTeleportStatus);
             return this.cachedNpcTeleportEntries;
         }
 

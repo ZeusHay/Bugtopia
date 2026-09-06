@@ -611,7 +611,6 @@ namespace HeartopiaMod
             this.ApplyOptimisticTransferToItemList(sentMap);
             this.transferBatch.Clear();
             this.transferStatus = statusMessage;
-            this.ScheduleTransferListRescan();
         }
 
         private void ApplyOptimisticTransferToItemList(Dictionary<uint, int> sentMap)
@@ -667,37 +666,112 @@ namespace HeartopiaMod
             }
         }
 
-        private void ScheduleTransferListRescan()
-        {
-            this.transferPendingRescanAt = Time.unscaledTime + 0.35f;
-            this.transferPendingRescanRetries = 6;
-        }
+        // ---------------------------------------------------------------- freshness gate
+        //
+        // Same shape as EnsureAutoSellBagItemsFresh, plus one rule that is specific to this list and
+        // is the reason a naive "just rescan on the event" is wrong here:
+        //
+        // AN AUTOMATIC RESCAN MUST NOT RESET THE SELECTION. selectedTransferIndex is a raw index
+        // into transferItems, and the list is re-sorted by DisplayName on every scan. Swapping it
+        // silently would repoint the selection at a different stack and drop the whole multi-select
+        // batch every time the inventory changed. The manual Scan button used to clear both ON
+        // PURPOSE, because a manual scan is an explicit reset; this is not one. So the selection is
+        // carried across by NetId and the batch is rebuilt keeping only stacks that still exist,
+        // with quantities clamped, exactly as ApplyOptimisticTransferToItemList already does.
+        private long transferItemsSeq = -1L;
+        private int transferItemsSource = -1;
+        private float transferItemsNextAllowedAt;
 
-        private void ProcessPendingTransferListRescan()
+        internal void EnsureTransferItemsFresh()
         {
-            if (this.transferPendingRescanRetries <= 0)
+            float now = Time.unscaledTime;
+            if (now < this.transferItemsNextAllowedAt)
             {
                 return;
             }
 
-            // Phase 5: "user is looking at Bag / Warehouse" is the UGUI shell's tab now (the
-            // IMGUI menu/tab gate is retired). Same cancel-when-hidden behavior.
-            if (!this.IsUguiShellBagWarehouseTabActive())
+            if (!this.IsGameDataQueryable)
             {
-                this.transferPendingRescanRetries = 0;
+                this.transferItemsNextAllowedAt = now + 1f;
                 return;
             }
 
-            if (Time.unscaledTime < this.transferPendingRescanAt)
+            // Never swap the list under a live click or a running +/- hold: both address stacks by
+            // index, and the OnUpdate/EventSystem order is not fixed.
+            if (Input.GetMouseButton(0) || this.uguiTransferQtyHoldItemIndex >= 0)
             {
                 return;
+            }
+
+            int storageKey = this.GetTransferScanStorageType();
+            long seq = this.GetBackpackChangeSeq(storageKey);
+            if (this.transferItems != null
+                && this.transferItemsSource == this.transferScanSource
+                && this.transferItemsSeq == seq
+                && this.IsBackpackChangeHookLive())
+            {
+                return;
+            }
+
+            uint selectedNetId = 0U;
+            if (this.transferItems != null
+                && this.selectedTransferIndex >= 0 && this.selectedTransferIndex < this.transferItems.Count)
+            {
+                TransferItemEntry selected = this.transferItems[this.selectedTransferIndex];
+                if (selected != null)
+                {
+                    selectedNetId = selected.NetId;
+                }
             }
 
             string statusMessage = this.transferStatus;
-            this.transferItems = this.ScanTransferItems(updateStatus: false);
+            List<TransferItemEntry> scanned = this.ScanTransferItems(updateStatus: false, log: false);
             this.transferStatus = statusMessage;
-            this.transferPendingRescanRetries--;
-            this.transferPendingRescanAt = Time.unscaledTime + 0.3f;
+            this.transferItems = scanned;
+            this.transferItemsSeq = seq;
+            this.transferItemsSource = this.transferScanSource;
+            this.transferItemsNextAllowedAt = Time.unscaledTime + 1f;
+
+            this.RemapTransferSelectionAfterRescan(selectedNetId);
+        }
+
+        // Carries the selection and the batch across a list the scan just rebuilt.
+        private void RemapTransferSelectionAfterRescan(uint selectedNetId)
+        {
+            this.selectedTransferIndex = -1;
+            if (this.transferItems == null)
+            {
+                this.transferBatch.Clear();
+                return;
+            }
+
+            Dictionary<uint, int> surviving = new Dictionary<uint, int>();
+            for (int i = 0; i < this.transferItems.Count; i++)
+            {
+                TransferItemEntry entry = this.transferItems[i];
+                if (entry == null || entry.NetId == 0U)
+                {
+                    continue;
+                }
+
+                if (entry.NetId == selectedNetId)
+                {
+                    this.selectedTransferIndex = i;
+                    this.transferQty = Mathf.Clamp(this.transferQty, 1, Math.Max(1, entry.Count));
+                }
+
+                if (this.transferBatch.TryGetValue(entry.NetId, out int batchQty))
+                {
+                    surviving[entry.NetId] = Mathf.Clamp(batchQty, 1, Math.Max(1, entry.Count));
+                }
+            }
+
+            // Stacks that no longer exist leave the batch; nothing else does.
+            this.transferBatch.Clear();
+            foreach (KeyValuePair<uint, int> kv in surviving)
+            {
+                this.transferBatch[kv.Key] = kv.Value;
+            }
         }
 
         private int GetTransferScanStorageType()
@@ -715,7 +789,7 @@ namespace HeartopiaMod
             return sourceStorageType == 1 ? 2 : 1;
         }
 
-        private List<TransferItemEntry> ScanTransferItems(bool updateStatus = true)
+        private List<TransferItemEntry> ScanTransferItems(bool updateStatus = true, bool log = true)
         {
             try
             {
@@ -729,7 +803,12 @@ namespace HeartopiaMod
                         ? (this.GetTransferScanSourceLabel() + ": " + items.Count + " stack(s), inspected=" + inspected)
                         : ("No items in " + this.GetTransferScanSourceLabel().ToLowerInvariant());
                 }
-                ModLogger.Msg("[TRANSFER] Scan " + this.GetTransferScanSourceLabel() + " found " + items.Count + " stack(s), inspected=" + inspected);
+                if (log)
+                {
+                    // The automatic path runs on every bag mutation; an unconditional line there
+                    // would drown the log. AutoSellLog is gated the same way.
+                    ModLogger.Msg("[TRANSFER] Scan " + this.GetTransferScanSourceLabel() + " found " + items.Count + " stack(s), inspected=" + inspected);
+                }
                 return items;
             }
             catch (Exception ex)

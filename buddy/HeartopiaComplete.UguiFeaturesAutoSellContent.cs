@@ -81,20 +81,20 @@ namespace HeartopiaMod
     //    autoSellScanSourceDropdownOpen=false write is IMGUI-only visual state — NOT reproduced.
     //    Stock-Dropdown nuance: re-picking the already-selected option fires no event (accepted,
     //    Birds/Auto-Buy) — the destructive pick body also keeps the Transfer-round index guard.
-    //  - ROW ACTION BLOCKING (:224-237): IMGUI disables Sell Selected + Scan Items while the
+    //  - ROW ACTION BLOCKING (:224-237): IMGUI disables Sell Selected while the
     //    dropdown is open (GUI.enabled = !blockRowActions). Reproduced two ways: the expanded
     //    probe (transform.Find("Dropdown List"), the Food & Repair stripping-proof idiom —
     //    IsUguiFoodRepairDropdownExpanded is reused directly) drives SetUguiButtonInteractable on
     //    every expanded-state change, AND both click handlers re-check the probe at click time
     //    (Auto-Buy's same-frame-race insurance). The stock popup's full-screen blocker already
     //    swallows the first outside click on top of that.
-    //  - SCAN (:230-236): autoSellBagItems = ScanBackpackForAutoSellItems() (never null), then
-    //    status = "<label> list refreshed" when Count > 0, else "No <lower> items found" —
-    //    verbatim, count-based. SELL SELECTED (:226-229): ExecuteDirectAutoSell(false).
+    //  - SCAN: the IMGUI button (:230-236) has no UGUI twin. The list is kept fresh by
+    //    EnsureAutoSellBagItemsFresh, driven off the game's own RefreshBackPackEvent sequence
+    //    (BackpackCacheFeature). SELL SELECTED (:226-229): ExecuteDirectAutoSell(false).
     //  - GRID REGION states (:253-347), mutually exclusive: hide-flag → hint only ("item list is
-    //    hidden. Scan Items still updates selected item data"); non-null non-empty → header
+    //    hidden. Selected item data stays live"); non-null non-empty → header
     //    LF("{0} Items ({1})") + the grid; non-null EMPTY → "No ... items found yet. Try again
-    //    after the world finishes loading."; null → "Press Scan Items to read ... data. Icons
+    //    after the world finishes loading."; null → "Reading ... data. Icons
     //    load automatically from the game." The three hint strings share one label (Bag/Warehouse
     //    EmptyLabel idiom); all contain the LIVE scan-source label and re-sync on the text tick.
     //  - CELL visuals (:299-333): fill/outline themeTopTabActiveStyle + 2px when selected vs
@@ -114,7 +114,7 @@ namespace HeartopiaMod
     //  - Localization roles: L("AUTO SELL") title; DrawSwitchToggle/action-button labels localize
     //    internally → ONE this.L each ("Auto", "Festival For Tokens", "Sell Whole Stack",
     //    "Sell Every Match", "Match Similar Items", "Hide Item List", "Sell Selected",
-    //    "Scan Items", "Open Sell Panel", "Open Token Sell"); explicit L("Clear");
+    //    "Open Sell Panel", "Open Token Sell"); explicit L("Clear");
     //    LF("Interval: {0:F0}s"/"Cap: {0}"/"Keep Per Item: {0}"/"{0} Items ({1})"); "Match Item"
     //    and "Status" are localized too. Everything else (the examples line — literal item keys —
     //    star info, sell-mode help, "Cap: ignored", every status/hint/summary string, the
@@ -216,7 +216,6 @@ namespace HeartopiaMod
             public bool SourceListenerWired;
             public int SourceLastValue;               // poll-fallback change detection
             public GameObject SellSelectedButton;
-            public GameObject ScanItemsButton;
             public bool RowActionsBlocked;            // last-applied dropdown-open block state
 
             // Status card
@@ -488,9 +487,6 @@ namespace HeartopiaMod
             handle.SellSelectedButton = this.CreateUguiPrimaryButton(scrollContent, "SellSelectedButton",
                 this.L("Sell Selected"), new System.Action(this.OnUguiFeaturesAutoSellSellSelectedClicked));
             PlaceUguiTopLeft(handle.SellSelectedButton, buttonsX, 339f, buttonW, 34f);
-            handle.ScanItemsButton = this.CreateUguiSecondaryButton(scrollContent, "ScanItemsButton",
-                this.L("Scan Items"), new System.Action(this.OnUguiFeaturesAutoSellScanClicked));
-            PlaceUguiTopLeft(handle.ScanItemsButton, buttonsX + buttonW + 10f, 339f, buttonW, 34f);
 
             // -------- Status card (:245-250 — 52 tall, two live lines) --------
             GameObject statusCard = this.CreateUguiGo("StatusCard", scrollContent);
@@ -716,8 +712,7 @@ namespace HeartopiaMod
                 {
                     handle.RowActionsBlocked = sourceOpen;
                     this.SetUguiButtonInteractable(handle.SellSelectedButton, !sourceOpen);
-                    this.SetUguiButtonInteractable(handle.ScanItemsButton, !sourceOpen);
-                }
+                        }
 
                 // Toggle re-syncs (external IMGUI edits) — WithoutNotify only.
                 this.SyncUguiToggleFromField(handle.AutoToggle, this.autoSellEnabled);
@@ -757,6 +752,10 @@ namespace HeartopiaMod
                     this.BuildUguiFeaturesAutoSellStarInfoText());
                 this.SyncUguiSelfLabelText(handle.SellModeHelpLabel, ref handle.SellModeHelpShown,
                     this.BuildUguiFeaturesAutoSellModeHelpText());
+
+                // Replaces the Scan Items button: the list rebuilds when the game says the
+                // inventory changed. Self-throttled and self-gated, see EnsureAutoSellBagItemsFresh.
+                this.EnsureAutoSellBagItemsFresh();
 
                 // Conditional layout (grid states + Cap visibility). The backend auto-tick and
                 // PetFeed both rewrite autoSellBagItems off-surface, so flips arrive any frame.
@@ -868,12 +867,12 @@ namespace HeartopiaMod
             {
                 string hint = this.autoSellHideBagItems
                     ? (this.GetAutoSellScanSourceLabel()
-                        + " item list is hidden. Scan Items still updates selected item data.")
+                        + " item list is hidden. Selected item data stays live.")
                     : (scanned
                         ? ("No " + this.GetAutoSellScanSourceLabel().ToLowerInvariant()
                             + " items found yet. Try again after the world finishes loading.")
-                        : ("Press Scan Items to read " + this.GetAutoSellScanSourceLabel().ToLowerInvariant()
-                            + " data. Icons load automatically from the game."));
+                        : ("Reading " + this.GetAutoSellScanSourceLabel().ToLowerInvariant()
+                            + " data... Icons load automatically from the game."));
                 this.SyncUguiSelfLabelText(handle.ListHintLabel, ref handle.ListHintShown, hint);
             }
 
@@ -1224,8 +1223,8 @@ namespace HeartopiaMod
             this.autoSellBagItems = null;
             this.autoSellBagItemScrollPos = Vector2.zero;
             this.autoSellStatus = "Scan source: " + this.GetAutoSellScanSourceLabel();
-            this.autoSellLastMatchSummary = "Press Scan Items to load "
-                + this.GetAutoSellScanSourceLabel().ToLowerInvariant() + " items.";
+            this.autoSellLastMatchSummary = "Loading "
+                + this.GetAutoSellScanSourceLabel().ToLowerInvariant() + " items...";
             try { this.SaveKeybinds(false); } catch { }
             if (handle != null && handle.Grid != null && handle.Grid.ContentRt != null)
             {
@@ -1248,21 +1247,6 @@ namespace HeartopiaMod
             this.RefreshUguiFeaturesAutoSellAfterAction(handle);
         }
 
-        // AutoSell.cs:230-236 — scan + the count-based status write, verbatim
-        // (ScanBackpackForAutoSellItems never returns null; the source dereferences .Count).
-        private void OnUguiFeaturesAutoSellScanClicked()
-        {
-            UguiShellFeaturesAutoSellHandle handle = this.uguiShellFeaturesAutoSell;
-            if (handle != null && IsUguiFoodRepairDropdownExpanded(handle.SourceDropdown))
-            {
-                return;
-            }
-            this.autoSellBagItems = this.ScanBackpackForAutoSellItems();
-            this.autoSellStatus = this.autoSellBagItems.Count > 0
-                ? (this.GetAutoSellScanSourceLabel() + " list refreshed")
-                : ("No " + this.GetAutoSellScanSourceLabel().ToLowerInvariant() + " items found");
-            this.RefreshUguiFeaturesAutoSellAfterAction(handle);
-        }
 
         // Cell click — AutoSell.cs:321-331 verbatim: the clicked cell REPLACES the whole
         // selection (key/staticId/star — its own identity always wins, incl. star 0), status +

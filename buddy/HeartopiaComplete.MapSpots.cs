@@ -70,6 +70,15 @@ namespace HeartopiaMod
         private const float MapResCooldownMatchSqr = 2.25f;
         private const float MapResScanInterval = 2f;
 
+        // Idle floor, used only when nothing depends on cold state. See RefreshCollectableScan for
+        // why it cannot be the floor in general.
+        private const float MapResIdleScanInterval = 5f;
+
+        // Hard floor an edge may NOT cross. A world load raises spawn edges continuously, so an
+        // unbounded "the world moved, scan now" would run a full seven-family registry walk every
+        // frame for the whole load. See RefreshCollectableScan.
+        private const float MapResEdgeScanFloor = 0.35f;
+
         // Deterministic icon pins for radar labels whose produce is FIXED by design tables. The
         // position-match (TryMatchCollectable, 3m XZ) can hit a NEIGHBORING entity of another type
         // (berry bushes cluster with stick bushes, fruit trees with plain trees) — the wrong produce
@@ -309,6 +318,24 @@ namespace HeartopiaMod
         private readonly System.Text.StringBuilder mapResGatherBreakdown = new System.Text.StringBuilder();
 
         private float mapResNextScanAt;
+
+        // Last value of the world-object edge counter this scan acted on. Compared with != because
+        // the counter wraps: the edges fire ~1650/s during a load.
+        private int mapResLastEdgeCount = -1;
+
+        // Earliest time an edge is allowed to trigger a scan. Bounds the load-time storm.
+        private float mapResEdgeFloorUntil;
+
+        // One scan on the very next tick, floor included. The floor exists to stop a LOAD from
+        // running the walk every frame; it is not meant to hold up a caller that is blocked waiting
+        // for a fresh answer. The collect dwell is exactly that caller: it confirms a pick and then
+        // sits in "verifying the node against the scan" until a scan postdates the confirmation, so
+        // every node paid the floor before the farm could move on.
+        internal void RequestImmediateCollectableScan()
+        {
+            this.mapResEdgeFloorUntil = 0f;
+            this.mapResNextScanAt = 0f;
+        }
         private bool mapResDiagLogged;
         private readonly List<MapResEntity> mapResEntities = new List<MapResEntity>(128);
         // EntityUtil.GetEntityResId(Entity) via AuraMono (managed EntityUtil is absent on this build).
@@ -1227,11 +1254,51 @@ namespace HeartopiaMod
         private void RefreshCollectableScan()
         {
             float now = Time.unscaledTime;
-            if (now < this.mapResNextScanAt)
+
+            // A world edge (spawn or despawn) skips the interval outright: the whole point of the
+            // registry is that a node appearing is known immediately instead of up to 2 s later.
+            //
+            // WHAT THE EDGE COUNTER CANNOT SEE, and why the 2 s floor survives for the auto-farm:
+            // cold state (inCold / availableNum / coldEndTime) is a FIELD MUTATION on a component
+            // that neither spawns nor despawns, so it raises no edge at all. Worse, the auto-farm
+            // does not merely read cold state, it reads the scan CLOCK: Farm.cs confirms a despawn
+            // only when a LATER scan no longer sees the node, and its hop waits on
+            // liveCollectableScanCompletedAt >= auraCollectNodeConfirmedAt + 0.2f — with no newer
+            // scan that hop never fires, and the dwell can time out first (the wait is clamped as
+            // low as 4 s). So a consumer of cold state keeps the 2 s cadence; only the draw-only
+            // case, where the scan exists to place markers, gets the idle floor.
+            // AN EDGE SHORTENS THE WAIT, IT DOES NOT REMOVE IT. This gate ran unbounded once and it
+            // froze the loading screen: a world load raises spawn edges continuously, so
+            // "edges != last" was true on EVERY frame and the seven-family walk below ran at frame
+            // rate for the whole load instead of every 2 s. Callers depend on the opposite — 
+            // FarmWalkFeature calls this every tick precisely because it is documented as
+            // self-throttled ("costs nothing when a fresh snapshot already exists"). So an edge may
+            // only pull the next scan forward to the floor, never to now.
+            int edges = this.GetWorldObjectEdgeCount();
+            bool worldMoved = edges != this.mapResLastEdgeCount;
+            bool coldConsumerActive = this.autoFarmActive || this.farmWalkActive;
+
+            if (now < this.mapResEdgeFloorUntil)
+            {
+                return;     // inside the floor: not even an edge gets through
+            }
+
+            if (!worldMoved && now < this.mapResNextScanAt)
             {
                 return;
             }
-            this.mapResNextScanAt = now + MapResScanInterval;
+
+            // Nothing streamed yet means nothing worth walking, and a half-loaded world is exactly
+            // when the edges fire hardest.
+            if (!this.IsWorldReady)
+            {
+                this.mapResEdgeFloorUntil = now + MapResEdgeScanFloor;
+                return;
+            }
+
+            this.mapResLastEdgeCount = edges;
+            this.mapResEdgeFloorUntil = now + MapResEdgeScanFloor;
+            this.mapResNextScanAt = now + (coldConsumerActive ? MapResScanInterval : MapResIdleScanInterval);
 
             this.EnsureEntityResIdMethods();
             this.EnsureProduceMethod();
@@ -1248,11 +1315,13 @@ namespace HeartopiaMod
                 if (this.mapResGatherClasses[f] == IntPtr.Zero)
                 {
                     // Retry every scan until the image is loaded (never lock on the first miss).
-                    this.mapResGatherClasses[f] = this.FindAuraMonoClassByFullName(MapResGatherComponentNames[f]);
-                    if (this.mapResGatherClasses[f] == IntPtr.Zero)
+                    // TryResolveAuraMonoClassAnySpelling generates the Gameplay/GamePlay, Il2Cpp and
+                    // ScriptsRefactory variants and then sweeps every loaded image, which covers the
+                    // blind spot in FindAuraMonoClassByFullName: that one infers the image from the
+                    // namespace, and EntityWorld is living proof a namespace can name the wrong one.
+                    if (this.TryResolveAuraMonoClassAnySpelling(MapResGatherComponentNames[f], out IntPtr gatherClass, out _))
                     {
-                        this.mapResGatherClasses[f] = this.FindAuraMonoClassByFullName(
-                            MapResGatherComponentNames[f].Replace(".Gameplay.", ".GamePlay."));
+                        this.mapResGatherClasses[f] = gatherClass;
                     }
                 }
 

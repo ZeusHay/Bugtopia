@@ -332,19 +332,18 @@ namespace HeartopiaMod
             data.autoBubbleCollectRadius = this.autoBubbleCollectRadius;
             data.petFeedScanRadiusMeters = this.petFeedScanRadiusMeters;
             data.netCookInterval = this.netCookInterval;
+            data.farmTownHopEnabled = this.farmTownHopEnabled;
+            data.farmAreaGlideDisabled = !this.farmAreaGlideEnabled;
+            data.farmTownHopLapsThreshold = this.farmTownHopLapsThreshold;
             data.netCookScanRadiusMeters = this.netCookScanRadiusMeters;
+            data.netCookStoveLimit = this.netCookStoveLimit;
             data.netCookMiniGameOnly = this.netCookMiniGameOnly;
             data.netCookMoveIngredients = this.netCookMoveIngredients;
-            data.netCookRememberStoves = this.netCookRememberStoves;
             data.netCookSlotManualMode = this.netCookSlotManualMode;
             data.netCookShowStoveMarkers = this.netCookShowStoveMarkers;
-            data.netCookStovePickEnabled = this.netCookStovePickEnabled;
-            data.netCookAutoScanEnabled = this.netCookAutoScanEnabled;
             data.netCookCookableOnly = this.netCookCookableOnly;
             data.netCookSlotPrefs = this.SerializeNetCookSlotPrefs();
             data.netCookCaptureOwnOnly = this.netCookCaptureOwnOnly;
-            data.netCookCaptureRadiusOnly = this.netCookCaptureRadiusOnly;
-            data.netCookUseAllIngredients = this.netCookUseAllIngredients;
             data.netCookCookQuantity = 1;
             data.homelandFarmWaterRadius = this.homelandFarmWaterRadius;
             data.homelandFarmAutoFertilizeEnabled = this.homelandFarmAutoFertilizeEnabled;
@@ -711,18 +710,20 @@ namespace HeartopiaMod
             this.petFeedScanRadiusMeters = Mathf.Clamp(data.petFeedScanRadiusMeters > 0f ? data.petFeedScanRadiusMeters : PetFeedDefaultScanRadiusMeters, PetFeedMinScanRadiusMeters, PetFeedMaxScanRadiusMeters);
             this.netCookInterval = Mathf.Clamp(data.netCookInterval > 0f ? data.netCookInterval : 1.5f, 0.25f, 10f);
             this.netCookScanRadiusMeters = Mathf.Clamp(data.netCookScanRadiusMeters > 0f ? data.netCookScanRadiusMeters : NetCookDefaultScanRadiusMeters, NetCookMinScanRadiusMeters, NetCookMaxScanRadiusMeters);
+            this.netCookStoveLimit = Mathf.Clamp(data.netCookStoveLimit, 0, NetCookMaxCaptureTargets);
+            this.farmTownHopEnabled = data.farmTownHopEnabled;
+            // Stored negated so a config written before this field existed keeps the on default.
+            this.farmAreaGlideEnabled = !data.farmAreaGlideDisabled;
+            this.farmTownHopLapsThreshold = data.farmTownHopLapsThreshold > 0
+                ? Mathf.Clamp(data.farmTownHopLapsThreshold, 1, 10)
+                : 1;
             this.netCookMiniGameOnly = data.netCookMiniGameOnly;
             this.netCookMoveIngredients = data.netCookMoveIngredients;
-            this.netCookRememberStoves = data.netCookRememberStoves;
             this.netCookSlotManualMode = data.netCookSlotManualMode;
             this.netCookShowStoveMarkers = data.netCookShowStoveMarkers;
-            this.netCookStovePickEnabled = data.netCookStovePickEnabled;
-            this.netCookAutoScanEnabled = data.netCookAutoScanEnabled;
             this.netCookCookableOnly = data.netCookCookableOnly;
             this.DeserializeNetCookSlotPrefs(data.netCookSlotPrefs);
             this.netCookCaptureOwnOnly = data.netCookCaptureOwnOnly;
-            this.netCookCaptureRadiusOnly = data.netCookCaptureRadiusOnly;
-            this.netCookUseAllIngredients = data.netCookUseAllIngredients;
             this.ResetNetCookDishLimitToDefault();
             this.homelandFarmWaterRadius = Mathf.Clamp(data.homelandFarmWaterRadius > 0f ? data.homelandFarmWaterRadius : HomelandFarmDefaultWaterRadius, HomelandFarmMinWaterRadius, HomelandFarmMaxWaterRadius);
             this.homelandFarmAutoFertilizeEnabled = data.homelandFarmAutoFertilizeEnabled;
@@ -1039,12 +1040,10 @@ namespace HeartopiaMod
             else if (line.Contains("petFeedScanRadiusMeters")) this.petFeedScanRadiusMeters = Mathf.Clamp(GetJsonFloat(line, "\"petFeedScanRadiusMeters\":"), PetFeedMinScanRadiusMeters, PetFeedMaxScanRadiusMeters);
             else if (line.Contains("netCookInterval")) this.netCookInterval = GetJsonFloat(line, "\"netCookInterval\":");
             else if (line.Contains("netCookScanRadiusMeters")) this.netCookScanRadiusMeters = Mathf.Clamp(GetJsonFloat(line, "\"netCookScanRadiusMeters\":"), NetCookMinScanRadiusMeters, NetCookMaxScanRadiusMeters);
+            else if (line.Contains("netCookStoveLimit")) this.netCookStoveLimit = Mathf.Clamp(GetJsonInt(line, "\"netCookStoveLimit\":"), 0, NetCookMaxCaptureTargets);
             else if (line.Contains("netCookMiniGameOnly")) this.netCookMiniGameOnly = line.IndexOf("true", StringComparison.OrdinalIgnoreCase) >= 0 || GetJsonInt(line, "\"netCookMiniGameOnly\":") != 0;
             else if (line.Contains("netCookMoveIngredients")) this.netCookMoveIngredients = line.IndexOf("true", StringComparison.OrdinalIgnoreCase) >= 0 || GetJsonInt(line, "\"netCookMoveIngredients\":") != 0;
-            else if (line.Contains("netCookRememberStoves")) this.netCookRememberStoves = line.IndexOf("true", StringComparison.OrdinalIgnoreCase) >= 0 || GetJsonInt(line, "\"netCookRememberStoves\":") != 0;
             else if (line.Contains("netCookCaptureOwnOnly")) this.netCookCaptureOwnOnly = line.IndexOf("true", StringComparison.OrdinalIgnoreCase) >= 0 || GetJsonInt(line, "\"netCookCaptureOwnOnly\":") != 0;
-            else if (line.Contains("netCookCaptureRadiusOnly")) this.netCookCaptureRadiusOnly = line.IndexOf("true", StringComparison.OrdinalIgnoreCase) >= 0 || GetJsonInt(line, "\"netCookCaptureRadiusOnly\":") != 0;
-            else if (line.Contains("netCookUseAllIngredients")) this.netCookUseAllIngredients = line.IndexOf("true", StringComparison.OrdinalIgnoreCase) >= 0 || GetJsonInt(line, "\"netCookUseAllIngredients\":") != 0;
             else if (line.Contains("autoFishScanTimeout")) this.saved_autoFishScanTimeout = GetJsonFloat(line, "\"autoFishScanTimeout\":");
                         else if (line.Contains("autoFishTeleportDelay")) this.saved_autoFishTeleportDelay = GetJsonFloat(line, "\"autoFishTeleportDelay\":");
                         // Prefix-collision guard — the empty body is the point, do not delete it.

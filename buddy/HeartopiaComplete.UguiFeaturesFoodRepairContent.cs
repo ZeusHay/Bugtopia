@@ -919,6 +919,18 @@ namespace HeartopiaMod
                     && this.autoEatFoodType == this.autoEatFoodOptions.Length - 1;
                 if (pickerVisible)
                 {
+                    // Drop the cached list when the game says the bag changed, so the picker
+                    // reflects a pickup or a craft without anyone pressing Rescan. The scan itself
+                    // still only runs with the bag panel open, exactly as before.
+                    long bagSeq = this.GetBackpackChangeSeq(BackpackStorageBackpack);
+                    if (this.scannedBagFoods != null && bagSeq != this.uguiFoodRepairBagSeq
+                        && this.IsBackpackChangeHookLive())
+                    {
+                        this.scannedBagFoods = null;
+                    }
+
+                    this.uguiFoodRepairBagSeq = bagSeq;
+
                     // :870-886 verbatim, incl. the else-if shape and the retry branch's missing
                     // "Found {N}" toast (source asymmetry â€” file header).
                     if (this.IsBagOpen() && this.scannedBagFoods == null)
@@ -1194,6 +1206,9 @@ namespace HeartopiaMod
 
         // Gui.cs:983-989 â€” clears the scan state and re-arms a 0.25s retry. Does NOT touch
         // customFoodPickMode and does NOT close the bag (unlike Done/Cancel).
+        // Backpack sequence the cached food list was built from.
+        private long uguiFoodRepairBagSeq = -1L;
+
         private void OnUguiFeaturesFoodRepairRescanClicked()
         {
             this.scannedBagFoods = null;

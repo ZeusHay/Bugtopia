@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using UnityEngine;
@@ -20,16 +19,16 @@ namespace HeartopiaMod
     // also resets the send count and can reselect the recipe. So the timer path is a separate,
     // MERGE-ONLY resolver that never clears anything.
     //
-    // COST. One full scan walks every cook-build component in range: measured on a 226-stove
-    // homeland it is roughly 1.5-2.5k AuraMono invokes and several hundred pinned handles, all in
-    // one frame on the synchronous path. The repo already calibrates work of that shape: BirdFarm
-    // forces a >= 9 s interval past ~300 entities, and the Mass Cook broad refresh uses 15 s.
-    // Hence a default interval in that range, and a coroutine that yields, rather than a
-    // per-frame poll.
+    // COST. Measured in the running game after the registry migration: 2.9 / 1.9 / 1.7 ms for a
+    // sweep that finds 24 stoves. The old figure in this comment (1.5-2.5k AuraMono invokes and
+    // several hundred pins) was measured on the pre-migration path, which inflated a generic and
+    // copied the component dictionary; reading the game's own dictionary costs neither.
     //
-    // WHEN IT RUNS. Only with the Mass Cook tab visible (nobody needs a stove scan while looking
-    // at another tab), only with the world queryable, and NEVER while cooking is active. The last
-    // one is not an optimisation: it is what keeps the merge away from the state the cook loop is
+    // WHEN IT RUNS. Globally, from OnUpdate, like every other feature. It used to hang off the
+    // Mass Cook tab driver on the strength of that stale cost figure, which bought nothing and
+    // meant the stove list was empty until you opened the tab and then waited out an interval.
+    // Two conditions remain, and neither is about cost: the world must be queryable, and cooking
+    // must NOT be active. The second is what keeps the merge away from the state the cook loop is
     // mutating.
     //
     // WHY THERE IS NO EVENT-DRIVEN VERSION. The mod already registers stoves from cooking events,
@@ -45,51 +44,52 @@ namespace HeartopiaMod
     public partial class HeartopiaComplete
     {
         private float nextNetCookAutoScanAt = 0f;
-        private object netCookAutoScanCoroutine = null;
+        private float netCookAutoScanFloorUntil = 0f;
+
+        // Silences the three per-scan lines while the AUTOMATIC sweep runs. The sweep is global
+        // now and fires every few seconds whether or not anyone is cooking, which put 6009 lines —
+        // 18% of an overnight log — into the file for a feature that was not in use. The manual
+        // capture path still logs normally: there a human asked, so an answer is wanted.
+        private bool netCookQuietScan;
+
+        // World the current target set belongs to. -1 = none held.
+        private int netCookTargetsEpoch = -1;
+        private int netCookTargetsWorldSeq = -1;
+
+        // Bumped on every level transition, town changes included. See DropNetCookTargetsOnWorldChange.
+        private int netCookWorldChangeSeq = 0;
+
+        internal void NoteNetCookWorldChanged()
+        {
+            this.netCookWorldChangeSeq++;
+        }
         private int netCookAutoScanAddedLast = 0;
         private float netCookAutoScanLastAt = 0f;
 
-        private const float NetCookAutoScanIntervalSeconds = 10f;
+        // Watermark against WorldObjectCacheFeature.GetWorldObjectEdgeCount(). -1 forces the first
+        // sweep: the counter starts at 0, so "never looked" must not compare equal to "no edges".
+        private int netCookAutoScanSeenEdgeCount = -1;
 
-        // A scan right after arriving reads a half-streamed world. The capture path already has a
-        // readiness gate for this; the interval just has to be long enough not to fight it.
-        private const float NetCookAutoScanWorldSettleSeconds = 6f;
+        // BACKSTOP, not the cadence. Only reached when the world has raised no edge at all: the
+        // world can change in ways the lifecycle events do not report (a stove built by someone
+        // else out of streaming range, say), so something has to look eventually.
+        private const float NetCookAutoScanIntervalSeconds = 5f;
 
-        internal string GetNetCookAutoScanStatus()
-        {
-            if (!this.netCookAutoScanEnabled)
-            {
-                return "Auto scan off.";
-            }
+        // Hard floor an edge may not cross. The sweep measures ~2 ms, so three per second is a
+        // rounding error on the frame budget, and it caps the cost during a load when the edge
+        // counter moves every single frame.
+        private const float NetCookAutoScanEdgeFloorSeconds = 0.35f;
 
-            if (this.netCookEnabled)
-            {
-                return "Paused while cooking.";
-            }
+        // Retry cadence while the capture path reports "not ready". This is NOT the scan interval:
+        // the readiness gate has its own warm-up windows, and the only job here is to be back the
+        // moment they close. It used to be 6 s, which stacked on top of the interval and made the
+        // first stove list show up ~10 s late.
+        private const float NetCookAutoScanNotReadyRetrySeconds = 0.5f;
 
-            if (this.netCookAutoScanCoroutine != null)
-            {
-                return "Scanning...";
-            }
-
-            float since = Time.unscaledTime - this.netCookAutoScanLastAt;
-            if (this.netCookAutoScanLastAt <= 0f)
-            {
-                return "Waiting for first scan.";
-            }
-
-            return "Last scan " + since.ToString("F0", CultureInfo.InvariantCulture) + "s ago"
-                + (this.netCookAutoScanAddedLast > 0
-                    ? (", +" + this.netCookAutoScanAddedLast.ToString(CultureInfo.InvariantCulture))
-                    : string.Empty)
-                + (this.IsWorldObjectCacheDirty() ? ", world changed" : ", world idle")
-                + ".";
-        }
-
-        // Driven from the Mass Cook tab update, which is already gated on that tab being visible.
+        // Driven from the global OnUpdate, next to ProcessNetCookLoop.
         internal void ProcessNetCookAutoScan()
         {
-            if (!this.netCookAutoScanEnabled || this.netCookAutoScanCoroutine != null)
+            if (!this.netCookAutoScanEnabled)
             {
                 return;
             }
@@ -100,77 +100,202 @@ namespace HeartopiaMod
                 return;
             }
 
+            this.DropNetCookTargetsOnWorldChange();
+
+            // THE EDGE DECIDES, THE CLOCK ONLY BACKSTOPS. This used to read the clock FIRST, which
+            // made the interval a gate rather than a ceiling: the world could raise an edge and the
+            // sweep still sat out the rest of the 5 s. That is the opposite of the design. The edge
+            // now bypasses the interval and is bounded only by a short floor, which is the same
+            // shape RefreshCollectableScan uses.
+            //
+            // A WATERMARK, NOT THE SHARED FLAG. ClearWorldObjectCacheDirty consumes the edge for
+            // every reader of the cache, so the next feature onto it would starve this one.
+            //
+            // AN EMPTY SET ALWAYS RE-ARMS. Reset Capture empties netCookTargets without touching the
+            // world, so on the edge gate alone the count stayed at 0 until something spawned: in a
+            // static town the stove list never came back. Nothing to cook on is by definition a
+            // stale answer.
             float now = Time.unscaledTime;
-            if (now < this.nextNetCookAutoScanAt)
+            int edgeCount = this.GetWorldObjectEdgeCount();
+            bool worldChanged = edgeCount != this.netCookAutoScanSeenEdgeCount;
+            bool wantScan = worldChanged || this.netCookTargets.Count <= 0 || this.netCookAutoScanLastAt <= 0f;
+
+            if (now < this.netCookAutoScanFloorUntil)
+            {
+                return;     // inside the floor: not even an edge gets through
+            }
+
+            if (!wantScan && now < this.nextNetCookAutoScanAt)
             {
                 return;
             }
 
             if (!this.IsWorldReady || !this.IsNetCookRuntimeCaptureReady(out _))
             {
-                // Not ready is not a failure; try again on the next tick rather than burning the
-                // interval on a world that is still loading.
-                this.nextNetCookAutoScanAt = now + NetCookAutoScanWorldSettleSeconds;
+                // Not ready is not a failure. Come back quickly: the readiness gate has its own
+                // warm-up windows and the only job here is to be back the moment they close. The
+                // floor is what keeps that retry off the per-frame path.
+                this.netCookAutoScanFloorUntil = now + NetCookAutoScanNotReadyRetrySeconds;
                 return;
             }
 
-            // The lifecycle edges tell us whether anything spawned or despawned since the last
-            // sweep. Nothing changed means the previous result is still the answer, so the interval
-            // passes without paying for a scan. This is what turns a fixed 10 s poll into something
-            // that only works when the world actually moved.
-            //
-            // The first sweep always runs: the flag starts dirty, and a session that somehow saw no
-            // edges would otherwise never scan at all.
-            bool worldChanged = this.IsWorldObjectCacheDirty();
-            if (!worldChanged && this.netCookAutoScanLastAt > 0f)
-            {
-                this.nextNetCookAutoScanAt = now + NetCookAutoScanIntervalSeconds;
-                return;
-            }
-
-            this.ClearWorldObjectCacheDirty();
+            this.netCookAutoScanFloorUntil = now + NetCookAutoScanEdgeFloorSeconds;
             this.nextNetCookAutoScanAt = now + NetCookAutoScanIntervalSeconds;
-            this.netCookAutoScanCoroutine = ModCoroutines.Start(this.NetCookAutoScanRoutine());
+            this.RunNetCookAutoScan(edgeCount);
         }
 
-        private IEnumerator NetCookAutoScanRoutine()
+        // A stove set belongs to the world it was found in. netIds are per-world and get recycled,
+        // so carrying them across a town change is not merely stale, it is wrong: the old town's 24
+        // entries survived alongside the new town's 24 and the panel read 48. Nothing re-streams the
+        // old ones, and nothing ever removed them, because the only thing that emptied this list was
+        // the Reset Capture button. The epoch is the honest owner of that lifetime.
+        //
+        // Everything keyed by netId goes together. The status caches especially: a recycled netId
+        // pointing at the previous world's cooking state is how the QTE relief ends up firing
+        // outside the Danger window and burning a dish.
+        private void DropNetCookTargetsOnWorldChange()
         {
-            // One frame of breathing room before the heavy walk, so the scan never lands in the
-            // same frame as the click that opened the tab.
-            yield return null;
+            // TWO SIGNALS, because neither covers the other. The epoch catches a real scene change;
+            // netCookWorldChangeSeq catches a TOWN change, which keeps the same scene and therefore
+            // never moves the epoch — measured across two confirmed town hops, which logged two
+            // level transitions and zero epoch lines. Stove netIds are reassigned by both.
+            if (this.netCookTargetsEpoch == auraMonoWorldEpoch
+                && this.netCookTargetsWorldSeq == this.netCookWorldChangeSeq)
+            {
+                return;
+            }
 
-            int added = 0;
+            this.netCookTargetsEpoch = auraMonoWorldEpoch;
+            this.netCookTargetsWorldSeq = this.netCookWorldChangeSeq;
+
+            int dropped = this.netCookTargets.Count;
+            this.netCookTargets.Clear();
+            this.netCookStatusCache.Clear();
+            this.netCookStatusByLevelObject.Clear();
+            this.netCookRegisteredTargets.Clear();
+            this.netCookRegisteredWorldCookers.Clear();
+            this.netCookMaterialNetIds.Clear();
+            this.netCookExcludedCookerNetIds.Clear();
+
+            this.netCookCookerNetId = 0U;
+            this.netCookCookerStaticId = 0;
+            this.netCookCookerType = 0;
+            this.netCookLevelObjectNetId = 0UL;
+            this.InvalidateNetCookRecipeCache();
+
+            // Force the next tick to sweep rather than wait out the backstop.
+            this.netCookAutoScanSeenEdgeCount = -1;
+            this.netCookAutoScanLastAt = 0f;
+
+            if (dropped > 0)
+            {
+                this.NetCookLog("world changed (epoch " + auraMonoWorldEpoch + "): dropped " + dropped + " stove(s) from the previous world.");
+            }
+        }
+
+        // SYNCHRONOUS, like every other consumer of the registry. This was a coroutine with two
+        // yields, and both were justified by the same stale cost figure as the tab gate: the sweep
+        // measures ~2 ms, so the frames it handed back bought nothing and only meant the stove list
+        // showed up two frames after the world told us it had changed.
+        private void RunNetCookAutoScan(int edgeCount)
+        {
             List<NetCookTargetContext> discovered = new List<NetCookTargetContext>(64);
-            string status = string.Empty;
-
-            bool ok = false;
+            bool ok;
+            this.netCookQuietScan = true;
             try
             {
                 // registerTargets:false — see the header. Discovery must not write the registry.
-                ok = this.TryResolveNetCookContextsFromCookBuildComponents(discovered, false, out status);
+                ok = this.TryResolveNetCookContextsFromCookBuildComponents(discovered, false, out _);
             }
             catch (Exception ex)
             {
                 this.NetCookLog("auto scan threw: " + ex.Message);
                 ok = false;
             }
+            finally
+            {
+                this.netCookQuietScan = false;
+            }
 
+            int added = 0;
             if (ok && discovered.Count > 0)
             {
-                yield return null;   // hand a frame back before mutating the working set
-
                 added = this.MergeNetCookAutoScanTargets(discovered);
+            }
+
+            // Advance the watermark only for a sweep that actually ran. One that threw, or that the
+            // resolver refused, leaves it where it was so the next tick retries the same edge
+            // instead of pretending it was handled.
+            if (ok)
+            {
+                this.netCookAutoScanSeenEdgeCount = edgeCount;
             }
 
             this.netCookAutoScanAddedLast = added;
             this.netCookAutoScanLastAt = Time.unscaledTime;
-            this.netCookAutoScanCoroutine = null;
 
             if (added > 0)
             {
                 this.NetCookLog("auto scan merged " + added + " new stove(s); set=" + this.netCookTargets.Count + ".");
                 // Positions are resolved during the merge, so the markers can refresh from cache.
                 this.SyncNetCookCaptureDebugEsp();
+            }
+        }
+
+        // The captured stove closest to the player, which is the one they are standing at.
+        private NetCookTargetContext PickNearestNetCookTarget()
+        {
+            Vector3 origin;
+            if (!this.TryGetNetCookScanOrigin(out origin, out _))
+            {
+                return null;
+            }
+
+            NetCookTargetContext best = null;
+            float bestSqr = float.MaxValue;
+            for (int i = 0; i < this.netCookTargets.Count; i++)
+            {
+                NetCookTargetContext candidate = this.netCookTargets[i];
+                if (candidate == null || !candidate.HasWorldPosition)
+                {
+                    continue;
+                }
+
+                float sqr = (candidate.WorldPosition - origin).sqrMagnitude;
+                if (sqr < bestSqr)
+                {
+                    bestSqr = sqr;
+                    best = candidate;
+                }
+            }
+
+            return best;
+        }
+
+        // Drops stoves that cannot cook what the adopted cooker cooks. Only ever runs right after
+        // an identity is adopted, and never while the cook loop owns the list.
+        private void RemoveNetCookTargetsOfOtherKinds()
+        {
+            if (this.netCookCookerStaticId <= 0)
+            {
+                return;
+            }
+
+            int removed = 0;
+            for (int i = this.netCookTargets.Count - 1; i >= 0; i--)
+            {
+                NetCookTargetContext candidate = this.netCookTargets[i];
+                if (candidate != null && candidate.CookerStaticId > 0
+                    && candidate.CookerStaticId != this.netCookCookerStaticId)
+                {
+                    this.netCookTargets.RemoveAt(i);
+                    removed++;
+                }
+            }
+
+            if (removed > 0)
+            {
+                this.NetCookLog("dropped " + removed + " stove(s) of a different kind; set=" + this.netCookTargets.Count + ".");
             }
         }
 
@@ -210,8 +335,19 @@ namespace HeartopiaMod
                     continue;
                 }
 
-                // A newly discovered stove of a different cooker type cannot cook the selected
-                // recipe; letting it in would make the set inconsistent with the recipe list.
+                // A stove of a different KIND cannot cook the selected recipe, and letting it in
+                // makes the working set inconsistent with the recipe list.
+                //
+                // The test used to be on CookerType, which reads 0 for every cooker on this build
+                // (see the "cookerType=0" in every Registered world cooker line), so it rejected
+                // nothing at all. CookerStaticId is the field that actually distinguishes them:
+                // 370001 is the ordinary stove, 370024 the onsen egg cooker with its single recipe.
+                if (this.netCookCookerStaticId > 0 && candidate.CookerStaticId > 0
+                    && candidate.CookerStaticId != this.netCookCookerStaticId)
+                {
+                    continue;
+                }
+
                 if (this.netCookCookerType > 0 && candidate.CookerType > 0
                     && candidate.CookerType != this.netCookCookerType)
                 {
@@ -223,7 +359,7 @@ namespace HeartopiaMod
                     continue;
                 }
 
-                if (this.netCookTargets.Count >= NetCookMaxCaptureTargets && !this.netCookRememberStoves)
+                if (this.netCookTargets.Count >= this.GetEffectiveNetCookStoveLimit())
                 {
                     break;
                 }
@@ -233,14 +369,27 @@ namespace HeartopiaMod
             }
 
             // First stoves ever seen: adopt the cooker identity so the recipe list can build.
+            //
+            // THE NEAREST ONE, NOT THE FIRST. This took netCookTargets[0] — whichever the ECS
+            // enumeration happened to yield first. That was harmless while the only source was the
+            // Capture button, which scanned around the player, so [0] WAS the stove being stood at.
+            // The automatic sweep is global, so [0] became arbitrary: measured in-game, a set of 45
+            // stoves that was overwhelmingly staticId 370001 adopted a 370024 onsen egg cooker and
+            // the recipe list collapsed to its single recipe, leaving the panel on "None" in front
+            // of a perfectly ordinary stove.
             if (added > 0 && this.netCookCookerStaticId <= 0 && this.netCookTargets.Count > 0)
             {
-                NetCookTargetContext primary = this.netCookTargets[0];
+                NetCookTargetContext primary = this.PickNearestNetCookTarget() ?? this.netCookTargets[0];
                 this.netCookCookerNetId = primary.CookerNetId;
                 this.netCookCookerStaticId = primary.CookerStaticId;
                 this.netCookCookerType = primary.CookerType;
                 this.netCookLevelObjectNetId = primary.LevelObjectNetId;
                 this.InvalidateNetCookRecipeCache();
+                this.NetCookLog("adopted cooker staticId=" + primary.CookerStaticId
+                    + " type=" + primary.CookerType + " from the nearest of " + this.netCookTargets.Count + " stove(s).");
+
+                // The set was gathered before an identity existed, so it can hold other kinds.
+                this.RemoveNetCookTargetsOfOtherKinds();
             }
 
             return added;

@@ -336,7 +336,6 @@ namespace HeartopiaMod
 
         private bool autoSellEventHooksRegistered;
         private bool autoSellBackpackDirty = true; // scan on the first run
-        private bool autoSellListDirty; // UI item list wants a refresh (set by the bag-change event)
 
         private void EnsureAutoSellEventHooks()
         {
@@ -349,12 +348,12 @@ namespace HeartopiaMod
             this.RegisterGameEventHook(AutoSellBackpackEventName, AutoSellBackpackEventBytes, this.OnAutoSellRefreshBackPackEvent);
         }
 
-        // Runs on the Unity main thread (event drain). Any storage mutation marks the UI item list
-        // dirty (it can show warehouse items too); only player-backpack mutations mark the Auto Sell
-        // scan dirty — other storages (garage, …) never feed the periodic sell.
+        // Runs on the Unity main thread (event drain). Only player-backpack mutations mark the Auto
+        // Sell scan dirty; other storages (garage, …) never feed the periodic sell. The UI item list
+        // watches BackpackCacheFeature's per-storage sequence instead of a flag here, so it can tell
+        // a warehouse change from a bag change.
         private void OnAutoSellRefreshBackPackEvent(GameEventSnapshot e)
         {
-            this.autoSellListDirty = true;
             if (e.ReadInt32(0) == AutoSellBackpackStorageType)
             {
                 this.autoSellBackpackDirty = true;
@@ -514,9 +513,11 @@ namespace HeartopiaMod
             }
 
             string statusMessage = this.autoSellStatus;
+            // Optimistic edit only. The real rebuild is EnsureAutoSellBagItemsFresh's job now:
+            // the sell raises RefreshBackPackEvent, the sequence moves, the gate rescans. This keeps
+            // the same-frame feedback the gate cannot give.
             this.ApplyOptimisticAutoSellToItemList(soldMap);
             this.autoSellStatus = statusMessage;
-            this.ScheduleAutoSellListRescan();
         }
 
         private void ApplyOptimisticAutoSellToItemList(Dictionary<uint, int> soldMap)
@@ -546,49 +547,78 @@ namespace HeartopiaMod
             }
         }
 
-        private void ScheduleAutoSellListRescan()
+        // ---------------------------------------------------------------- freshness gate
+        //
+        // The item list used to need a Scan button and a hand-rolled retry poll. Both are gone: the
+        // list is rebuilt when the game says the inventory changed, and not otherwise.
+        //
+        // Five things this has to respect, each one learned the hard way:
+        //
+        // COST. A full scan measures ~49 ms on a full inventory, three frames' worth. So there is a
+        // hard 1 s floor under it even when the sequence moves, and the floor is applied FIRST and
+        // unconditionally: the readiness probe below is not free either.
+        //
+        // READINESS is IsGameDataQueryable, not the panel-level probe. This runs from a per-frame UI
+        // refresh, and reaching BackPackSystem before the world is queryable is what killed the
+        // process with an uncatchable AV once already.
+        //
+        // THE SOURCE IS PART OF THE KEY. Bag, Warehouse and Both read different storages, so a list
+        // built for one is stale for another even with the sequence sitting still.
+        //
+        // THE HOOK HAS TO BE LIVE before the sequence may be trusted. Registration is metadata; the
+        // detour behind it can install late or not at all, and a consumer that trusted a counter
+        // which never moves would freeze on its first result.
+        //
+        // NEVER SWAP THE LIST UNDER A LIVE CLICK. The cell handler dereferences autoSellBagItems by
+        // index at click time and the OnUpdate/EventSystem order is not fixed.
+        private long autoSellBagItemsSeq = -1L;
+        private int autoSellBagItemsSource = -1;
+        private float autoSellBagItemsNextAllowedAt;
+
+        private int GetAutoSellBackpackStorageKey()
         {
-            // One event-gated rescan instead of blind retry polling: wait for the server's
-            // RefreshBackPackEvent (the bag actually changed) with a deadline fallback for the
-            // time before the event hook installs.
-            this.EnsureAutoSellEventHooks();
-            this.autoSellListDirty = false;
-            this.autoSellPendingRescanAt = Time.unscaledTime + 0.35f;
-            this.autoSellPendingRescanRetries = 1;
+            switch (Mathf.Clamp(this.autoSellScanSource, 0, 2))
+            {
+                case 1: return BackpackStorageWarehouse;
+                case 2: return BackpackStorageAny;
+                default: return BackpackStorageBackpack;
+            }
         }
 
-        private void ProcessPendingAutoSellListRescan()
+        internal void EnsureAutoSellBagItemsFresh()
         {
-            if (this.autoSellPendingRescanRetries <= 0)
+            float now = Time.unscaledTime;
+            if (now < this.autoSellBagItemsNextAllowedAt)
             {
                 return;
             }
 
-            // Phase 5: "user is looking at the Auto Sell tab" is the UGUI shell's sub-tab now
-            // (the IMGUI menu/tab gate is retired). Same cancel-when-hidden behavior.
-            if (!this.IsUguiShellFeaturesSubTabActive(UguiShellFeaturesAutoSellSubIndex))
+            if (!this.IsGameDataQueryable)
             {
-                this.autoSellPendingRescanRetries = 0;
+                this.autoSellBagItemsNextAllowedAt = now + 1f;
                 return;
             }
 
-            if (Time.unscaledTime < this.autoSellPendingRescanAt)
+            if (Input.GetMouseButton(0))
             {
                 return;
             }
 
-            bool hookLive = this.IsGameEventHookInstalled(AutoSellBackpackEventName);
-            bool deadlinePassed = Time.unscaledTime >= this.autoSellPendingRescanAt + 2f;
-            if (hookLive && !this.autoSellListDirty && !deadlinePassed)
+            long seq = this.GetBackpackChangeSeq(this.GetAutoSellBackpackStorageKey());
+            if (this.autoSellBagItems != null
+                && this.autoSellBagItemsSource == this.autoSellScanSource
+                && this.autoSellBagItemsSeq == seq
+                && this.IsBackpackChangeHookLive())
             {
-                return; // bag unchanged so far — wait for the event (or the deadline)
+                return;
             }
 
             string statusMessage = this.autoSellStatus;
             this.autoSellBagItems = this.ScanBackpackForAutoSellItems();
             this.autoSellStatus = statusMessage;
-            this.autoSellPendingRescanRetries = 0;
-            this.autoSellListDirty = false;
+            this.autoSellBagItemsSeq = seq;
+            this.autoSellBagItemsSource = this.autoSellScanSource;
+            this.autoSellBagItemsNextAllowedAt = Time.unscaledTime + 1f;
         }
 
         private bool IsAutoSellWorldReady()
@@ -2756,6 +2786,9 @@ namespace HeartopiaMod
             return false;
         }
 
+        // Sequence the current snapshot was built from. -1 = never built.
+        private long directBackpackRuntimeSnapshotSeq = -1L;
+
         private bool TryRefreshDirectBackpackRuntimeSnapshot(bool forceRefresh)
         {
             float now = Time.unscaledTime;
@@ -2763,14 +2796,33 @@ namespace HeartopiaMod
             {
                 return false;
             }
-            float snapshotTtl = this.IsBagAutomationActiveOrQueued()
-                ? BusyDirectBackpackRuntimeSnapshotTtl
-                : DirectBackpackRuntimeSnapshotTtl;
-            if (!forceRefresh
-                && this.directBackpackRuntimeItems.Count > 0
-                && now - this.directBackpackRuntimeSnapshotAt <= snapshotTtl)
+            // THE CLOCK IS THE FALLBACK, NOT THE RULE. This snapshot walks BackPackSystem.GetAllItem
+            // and pins every item, and it used to do so every 0.8 s no matter what — a periodic
+            // sweep of exactly the kind the cache exists to end. While the change hook is live the
+            // snapshot is kept for as long as the backpack sequence sits still, however long that
+            // is; the TTL only comes back when the detour is not installed, because then the
+            // sequence can stay frozen while the inventory moves.
+            long bagSeq = this.GetBackpackChangeSeq(BackpackStorageBackpack);
+            bool hookLive = this.IsBackpackChangeHookLive();
+            if (!forceRefresh && this.directBackpackRuntimeItems.Count > 0)
             {
-                return true;
+                if (hookLive)
+                {
+                    if (bagSeq == this.directBackpackRuntimeSnapshotSeq)
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    float snapshotTtl = this.IsBagAutomationActiveOrQueued()
+                        ? BusyDirectBackpackRuntimeSnapshotTtl
+                        : DirectBackpackRuntimeSnapshotTtl;
+                    if (now - this.directBackpackRuntimeSnapshotAt <= snapshotTtl)
+                    {
+                        return true;
+                    }
+                }
             }
 
             this.ClearDirectBackpackRuntimeItems();
@@ -2785,6 +2837,7 @@ namespace HeartopiaMod
             if (this.TryBuildDirectBackpackRuntimeSnapshotAuraMono())
             {
                 this.directBackpackRuntimeSnapshotAt = now;
+                this.directBackpackRuntimeSnapshotSeq = bagSeq;
                 this.directBackpackRuntimeSnapshotSource = "auraMono";
                 this.nextDirectBackpackSnapshotRetryAt = -999f;
                 return true;

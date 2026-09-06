@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -8371,6 +8371,45 @@ namespace HeartopiaMod
             if (componentClass == IntPtr.Zero || !HomelandFarmAllowUnsafeAuraMonoGetComponents)
             {
                 return false;
+            }
+
+            // Registry path first (WorldObjectCacheFeature). EntityWorld already keeps
+            // ComponentSystem._components : Dictionary<netId, EntityComponent> per type, updated by
+            // the game on every add and remove, and GetComponents<T> below is literally a COPY of
+            // that dictionary. Reading it through GetComponentSystem(Type) skips both the copy and
+            // the generic inflate, which is the expensive and crash-prone half of the path below.
+            //
+            // Every caller in the mod goes through this method, so this one branch is what moves the
+            // whole mod off periodic scanning: the data is always current because the game maintains
+            // it, and no feature needs a Refresh button to see it.
+            //
+            // Falls through on failure rather than reporting one: a type with no live instance has
+            // no ComponentSystem yet, and the old path answers that case identically (empty).
+            List<IntPtr> registryItems = new List<IntPtr>();
+            List<uint> registryPins = pins ?? new List<uint>();
+            if (this.TryGetWorldObjectsByClass(componentClass, registryItems, registryPins))
+            {
+                infrastructureOk = true;
+                if (registryItems.Count > 0)
+                {
+                    // A caller that passed no pin list still gets pinned handles back, and nobody
+                    // downstream owns them. Free them here rather than leaking one gchandle per
+                    // component; the returned pointers stay valid for the caller's frame.
+                    if (pins == null)
+                    {
+                        FreeAuraMonoPins(registryPins);
+                    }
+
+                    components = registryItems;
+                    return true;
+                }
+            }
+            else if (pins != null)
+            {
+                // The failed attempt may have left pins behind; the caller's list must not carry
+                // handles that belong to a read that did not happen.
+                FreeAuraMonoPins(pins);
+                pins.Clear();
             }
 
             if (!this.TryAuraMonoEntitiesGetComponentsInfraReady(out _))

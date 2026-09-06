@@ -64,11 +64,10 @@ namespace HeartopiaMod
 
             if (!this.HasNetCookContext() && !this.TryCaptureNetCookFromCurrentTarget())
             {
-                if (string.IsNullOrWhiteSpace(this.netCookStatus))
+                if (!string.IsNullOrWhiteSpace(this.netCookStatus))
                 {
-                    this.netCookStatus = "Capture a cooker target first.";
+                    this.AddMenuNotification(this.netCookStatus, new Color(1f, 0.55f, 0.55f));
                 }
-                this.AddMenuNotification(this.netCookStatus, new Color(1f, 0.55f, 0.55f));
                 return;
             }
 
@@ -2829,26 +2828,34 @@ namespace HeartopiaMod
             this.NetCookDiagLog("capture: " + message);
         }
 
-        // Cap enforcement for capture results. With Remember Stoves ON the contract is absolute:
-        // EVERY captured stove stays in the working set, no exceptions — the cap only bounds the
-        // memoryless mode, where it keeps the CLOSEST stoves (post-distance-sort) instead of
-        // whichever the ECS enumeration yielded first.
+        // The working-set ceiling the user actually controls. 0 on the Stove Limit slider means
+        // "every stove found", which still stops at the hard NetCookMaxCaptureTargets the capture
+        // passes are written against.
+        internal int GetEffectiveNetCookStoveLimit()
+        {
+            int limit = this.netCookStoveLimit;
+            if (limit <= 0 || limit > NetCookMaxCaptureTargets)
+            {
+                return NetCookMaxCaptureTargets;
+            }
+
+            return limit;
+        }
+
+        // Cap enforcement for capture results. The list arrives distance-sorted, so trimming the
+        // tail keeps the CLOSEST stoves rather than whichever the ECS enumeration happened to yield
+        // first — which is what makes a low Stove Limit useful instead of arbitrary.
         private void TrimNetCookTargetsToClosest(List<NetCookTargetContext> targets, string label)
         {
-            if (targets == null || targets.Count <= NetCookMaxCaptureTargets)
+            int limit = this.GetEffectiveNetCookStoveLimit();
+            if (targets == null || targets.Count <= limit)
             {
                 return;
             }
 
-            if (this.netCookRememberStoves)
-            {
-                this.NetCookCaptureLog("Keeping all " + targets.Count + " " + label + " (Remember Stoves).");
-                return;
-            }
-
-            int trimmed = targets.Count - NetCookMaxCaptureTargets;
-            targets.RemoveRange(NetCookMaxCaptureTargets, trimmed);
-            this.NetCookCaptureLog("Kept the closest " + NetCookMaxCaptureTargets + " " + label + "; trimmed " + trimmed + " farther one(s).");
+            int trimmed = targets.Count - limit;
+            targets.RemoveRange(limit, trimmed);
+            this.NetCookCaptureLog("Kept the closest " + limit + " " + label + "; trimmed " + trimmed + " farther one(s).");
         }
 
         // One target per burner, keyed by the STABLE wire lo. The per-source dedupe keys on
@@ -6719,8 +6726,8 @@ namespace HeartopiaMod
                     this.RegisterNetCookTargets(targets);
                 }
                 status = "Captured " + targets.Count + " stove(s) from cook-build registry within " + maxScanDistance.ToString("F0") + "m.";
-                this.NetCookLog("Cook-build registry scan entities=" + inspectedEntities + " cookBuilds=" + inspectedCookBuilds + " burners=" + inspectedBurners + " selectedStatic=" + desiredCookerStaticId + " selectedType=" + desiredCookerType + ".");
-                this.NetCookLog(status);
+                if (!this.netCookQuietScan) this.NetCookLog("Cook-build registry scan entities=" + inspectedEntities + " cookBuilds=" + inspectedCookBuilds + " burners=" + inspectedBurners + " selectedStatic=" + desiredCookerStaticId + " selectedType=" + desiredCookerType + ".");
+                if (!this.netCookQuietScan) this.NetCookLog(status);
                 this.LogNetCookTargetSummary(targets);
                 return true;
                 }
@@ -6860,7 +6867,7 @@ namespace HeartopiaMod
                 summary.Add(target.CookerNetId + "/lo=" + target.LevelObjectNetId + "/static=" + target.CookerStaticId + "/d=" + distanceText);
             }
 
-            this.NetCookLog("Target order: " + string.Join(", ", summary));
+            if (!this.netCookQuietScan) this.NetCookLog("Target order: " + string.Join(", ", summary));
         }
 
         private void SortNetCookTargetsByDistanceFromScanOrigin(List<NetCookTargetContext> targets)
@@ -8794,8 +8801,8 @@ namespace HeartopiaMod
 
         private void ResetNetCookDishLimitToDefault()
         {
-            this.netCookCookQuantity = 1;
-            this.netCookCookQuantityInput = "1";
+            this.netCookCookQuantity = 0;
+            this.netCookCookQuantityInput = "0";
         }
 
         private void RefreshNetCookMaxCookQuantity(bool force = false)

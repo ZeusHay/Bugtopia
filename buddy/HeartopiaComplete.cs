@@ -263,8 +263,6 @@ namespace HeartopiaMod
         private MethodInfo cachedAutoSellNetIdFromUIntMethod = null;
         private bool autoSellQualityLookupResolved = false;
         private Vector2 autoSellBagItemScrollPos = Vector2.zero;
-        private float autoSellPendingRescanAt = 0f;
-        private int autoSellPendingRescanRetries = 0;
         private bool isRepairing = false;
         private int repairStep = 0;
         private float stepTimer = 0f;
@@ -668,8 +666,6 @@ namespace HeartopiaMod
             // (UpdateTransferQtyHoldRepeat is gone with the IMGUI Bag/Warehouse tab — the UGUI
             // panel runs its own +/- hold-repeat with its own state,
             // HeartopiaComplete.UguiBagWarehouseContent.cs.)
-            this.ProcessPendingTransferListRescan();
-            this.ProcessPendingAutoSellListRescan();
             this.UpdatePetPlayAutomation();
             this.UpdateGameUiClickBlockState();
             Breadcrumbs.Drop("ou.uiblock");
@@ -1354,6 +1350,12 @@ namespace HeartopiaMod
             {
                 this.ProcessNetCookLoop();
             }
+
+            // Stove discovery, global like every other feature's. It used to hang off the Mass Cook
+            // tab driver, justified by a cost measured BEFORE the registry migration; the sweep is
+            // now 2 ms for 24 stoves, so the tab gate bought nothing and only meant the list was
+            // empty until you looked at it. It is edge-gated, so a still world pays nothing at all.
+            this.ProcessNetCookAutoScan();
             this.ProcessSnowSculptureOnUpdate();
             this.ProcessSandSculptureOnUpdate();
             this.ProcessSeaCleanQteOnUpdate();
@@ -1398,6 +1400,9 @@ namespace HeartopiaMod
             if (flag10)
             {
                 this.RunAutoFarmLogic();
+                // Drives an armed town hop through its loot grace. Inside the farm-active branch on
+                // purpose: a hop is only ever the farm's to request.
+                this.ProcessFarmTownHopPending();
                 if (this.autoFarmAutoStopEnabled && this.autoFarmAutoStopAt > 0f && Time.unscaledTime >= this.autoFarmAutoStopAt)
                 {
                     this.ToggleAutoFarm();
@@ -2767,10 +2772,64 @@ namespace HeartopiaMod
             {
                 if (!this.priorityLocationCooldowns.ContainsKey(loc) || (Time.unscaledTime - this.priorityLocationCooldowns[loc]) > 300f)
                 {
+                    // Still work to do on this tour.
+                    this.farmPriorityRouteHadWork = true;
+
+                    // Count the STOP, not the tick. This method is polled every frame while the
+                    // farm scans, so reporting unconditionally would turn the stop counter into a
+                    // frame counter.
+                    if (loc != this.farmPriorityLastReportedStop)
+                    {
+                        this.farmPriorityLastReportedStop = loc;
+                        this.NoteFarmTownHopStop(this.GetPriorityLocationName(loc));
+                    }
+
                     return loc;
                 }
             }
+
+            // ROUTE CLOSED, PRIORITY EDITION. With Loot Priorities driving the farm this method IS
+            // the rotation: it hands back the first enabled area that is not on cooldown, and an
+            // area only goes on cooldown once it is EXHAUSTED (Interaction.cs, "Priority location
+            // exhausted -> cooldown start"). So "every active area is on cooldown" means every area
+            // on the list has been worked dry — the same fact the farmLocations wrap reports for
+            // the ordinary rotation, which is the path this one bypasses entirely.
+            //
+            // That bypass is why the lap counter read 0 forever: it watched currentLocationIndex,
+            // and in priority mode nothing ever moves it.
+            //
+            // Edge-triggered on purpose. This runs every tick while the farm is idle-scanning, and
+            // without the latch it would count a lap per frame.
+            if (this.activePriorityLocations.Count > 0 && this.farmPriorityRouteHadWork)
+            {
+                this.farmPriorityRouteHadWork = false;
+                this.farmPriorityLastReportedStop = Vector3.positiveInfinity;
+                ModLogger.Msg("[TownHop] priority route closed: all " + this.activePriorityLocations.Count
+                    + " active area(s) exhausted and on cooldown.");
+                this.NoteFarmTownHopLapCompleted();
+            }
+
             return null; // All on cooldown or none active
+        }
+
+        // Latch for the priority-route lap edge: true while at least one area is still workable.
+        private bool farmPriorityRouteHadWork = false;
+
+        // Last anchor reported as a stop, so the per-frame poll reports each area once.
+        private Vector3 farmPriorityLastReportedStop = Vector3.positiveInfinity;
+
+        // Label for a priority anchor, for the status line and the log. Empty when unknown.
+        private string GetPriorityLocationName(Vector3 loc)
+        {
+            foreach (KeyValuePair<string, Vector3> kv in this.priorityLocations)
+            {
+                if (kv.Value == loc)
+                {
+                    return kv.Key;
+                }
+            }
+
+            return string.Empty;
         }
 
 
@@ -4197,7 +4256,7 @@ namespace HeartopiaMod
 
         private float nextNpcTeleportDebugLogTime;
 
-        private string npcTeleportStatus = "Press Refresh NPCs";
+        private string npcTeleportStatus = "Loading NPCs...";
         private string npcTeleportSearchText = "";
 
         // Token: 0x04000014 RID: 20
@@ -4360,6 +4419,11 @@ namespace HeartopiaMod
         // (NetCookMaxActionsPerTick) already bounds the frame cost, so a larger capture set only
         // lengthens the round-robin, it doesn't spike a frame.
         private const int NetCookMaxCaptureTargets = 128;
+
+        // Ceiling on how many captured stoves a run actually uses. 0 = every stove found. This is
+        // the knob the Cook Delay slider used to occupy: the delay was a pacing workaround from
+        // before the stove set was bounded, and bounding the set is the honest control.
+        private int netCookStoveLimit = 0;
         // Scan-phase headroom: public kitchens exceed 128 burners, and capping DURING enumeration
         // keeps whichever stoves the ECS list happens to yield first — the player's own stoves can
         // fall off the set ("assist skips one of my dishes"). Collect up to this many, sort by
@@ -4389,7 +4453,9 @@ namespace HeartopiaMod
         // without re-scanning, bypassing the distance/position culls so remote re-cooks use ALL
         // remembered stoves (not just the last one). The registry (netCookRegisteredTargets) is the
         // in-memory store; this toggle controls reuse. Cleared by Reset Capture.
-        private bool netCookRememberStoves = false;
+        // Fixed: the stove set now belongs to the world epoch, so remembering across towns is
+        // exactly the ghost-stove bug it used to cause.
+        private readonly bool netCookRememberStoves = false;
         // Capture Own: keep only stoves standing inside the player's OWN field/plot
         // (Entities.fieldSystem.GetFieldByOwnerId(self) -> FieldComponent.CheckInArea) — skip
         // neighbors' stoves in shared towns.
@@ -4397,9 +4463,11 @@ namespace HeartopiaMod
         // Capture Radius: capture strictly from the live radius scans, ignoring the session
         // registries (registered-cache restore + registered world-cooker/target expansion) — a
         // fresh "what is around me right now" capture.
-        private bool netCookCaptureRadiusOnly = false;
+        // Fixed on: the Scan Radius slider IS the control. A checkbox that only decided whether
+        // the slider counted was a second switch for one setting.
+        private readonly bool netCookCaptureRadiusOnly = true;
         // Runtime-only (not saved to config): parallel status probes for remote-cook diagnostics.
-        private bool netCookStatusDiagEnabled = false;
+        private readonly bool netCookStatusDiagEnabled = false;
         private bool netCookStatusDiagEventHooksRegistered = false;
         private readonly Dictionary<uint, float> netCookStatusDiagLastLogAt = new Dictionary<uint, float>(16);
         private int netCookStatusDiagStartCookEvents = 0;
@@ -4410,7 +4478,7 @@ namespace HeartopiaMod
         private bool netCookStatusDiagSessionAnnounced = false;
         private float nextNetCookDiagHeartbeatAt = 0f;
         private bool netCookMoveIngredients = false;
-        private bool netCookUseAllIngredients = false;
+        private readonly bool netCookUseAllIngredients = true;
         // Use Universal Ingredient: top up the material slots the game's AutoFill could not fill from
         // the bag with NetCookUniversalIngredientStaticId. Real ingredients are always spent FIRST
         // (warehouse move -> AutoFill); the universal item only covers what is still missing, because
@@ -4429,8 +4497,10 @@ namespace HeartopiaMod
         private int netCookUniversalSlotsFilled = 0;
         private float nextNetCookUniversalFillLogAt = 0f;
         private float nextNetCookUniversalSkipLogAt = 0f;
-        private int netCookCookQuantity = 1;
-        private string netCookCookQuantityInput = "1";
+        // 0 = unlimited, which is what the label has always promised and the parser has always
+        // accepted; only the defaults disagreed.
+        private int netCookCookQuantity = 0;
+        private string netCookCookQuantityInput = "0";
         private int netCookMaxCookQuantity = 0;
         private float nextNetCookMaxRefreshAt = 0f;
         private float netCookInterval = 1.5f;
@@ -4444,7 +4514,7 @@ namespace HeartopiaMod
         private int netCookSentCount = 0;
         private int netCookCompletedDishCount = 0;
         private int netCookCommittedDishCount = 0;
-        private string netCookStatus = "Capture a cooker target first.";
+        private string netCookStatus = string.Empty;
         private bool netCookCaptureInProgress = false;
         private object netCookCaptureCoroutine = null;
         private object netCookCleanupCoroutine = null;
@@ -4470,11 +4540,11 @@ namespace HeartopiaMod
         private bool netCookSlotManualMode = false;
         // World markers over captured stoves, and click-to-toggle on them.
         private bool netCookShowStoveMarkers = false;
-        private bool netCookStovePickEnabled = false;
-        // Periodic stove discovery, replacing the Capture button.
-        private bool netCookAutoScanEnabled = false;
+        private readonly bool netCookStovePickEnabled = true;
+        // Periodic stove discovery, replacing the Capture button. The button is hidden
+        // (UguiFeaturesMassCookContent :376), so with this off there is no stove source at all.
+        private readonly bool netCookAutoScanEnabled = true;
         private bool worldObjectHooksInstalled = false;
-        private int worldObjectHooksInstalledEpoch = -1;
         // Hide recipes the current stock cannot cover.
         private bool netCookCookableOnly = false;
         // -1 = the grid shows recipes. >= 0 = it shows the candidate items for that slot.
@@ -4886,8 +4956,6 @@ namespace HeartopiaMod
         // (transferQtyHold* are gone with the IMGUI stepper — the UGUI Bag/Warehouse panel owns
         // its own hold-repeat state, HeartopiaComplete.UguiBagWarehouseContent.cs.)
         private string transferStatus = "Idle";
-        private float transferPendingRescanAt = 0f;
-        private int transferPendingRescanRetries = 0;
         private readonly Dictionary<uint, int> transferBatch = new Dictionary<uint, int>();
         private IntPtr transferMonoMoveBatchMethod = IntPtr.Zero;
 
@@ -4911,6 +4979,17 @@ namespace HeartopiaMod
 
         // Token: 0x04000046 RID: 70
         private int currentLocationIndex = 0;
+
+        // Farm Town Hop (FarmTownHopFeature.cs). Persisted; every other field of the feature is
+        // session state by nature.
+        private bool farmTownHopEnabled = false;
+
+        // Cross to a far farm area in short hops instead of one warp. See FarmAreaGlideFeature.
+        private bool farmAreaGlideEnabled = true;
+
+        // Completed laps of the waypoint rotation before the town is considered spent. 1 = hop as
+        // soon as the route closes, which is the whole point of the feature.
+        private int farmTownHopLapsThreshold = 1;
 
         // Token: 0x04000047 RID: 71
         private HeartopiaComplete.AutoFarmState farmState = HeartopiaComplete.AutoFarmState.Idle;

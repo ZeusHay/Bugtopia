@@ -2409,15 +2409,36 @@ namespace HeartopiaMod
             try
             {
                 float now = Time.realtimeSinceStartup;
-                if (this.autoSellBagItems != null && now < this.petFeedNextFullBackpackFoodScanAt)
+
+                // The 6 s TTL is the fallback, not the rule. While the bag-change hook is live the
+                // cached list is kept for as long as the game says the bag has not moved, which is
+                // what makes the Scan Food button unnecessary rather than merely slower.
+                long bagSeq = this.GetBackpackChangeSeq(this.GetAutoSellBackpackStorageKey());
+                if (this.autoSellBagItems != null)
                 {
-                    return this.autoSellBagItems.Count;
+                    if (this.IsBackpackChangeHookLive())
+                    {
+                        if (bagSeq == this.autoSellBagItemsSeq
+                            && this.autoSellBagItemsSource == this.autoSellScanSource)
+                        {
+                            return this.autoSellBagItems.Count;
+                        }
+                    }
+                    else if (now < this.petFeedNextFullBackpackFoodScanAt)
+                    {
+                        return this.autoSellBagItems.Count;
+                    }
                 }
 
                 List<AutoSellBagItemEntry> scannedItems = this.ScanBackpackForAutoSellItems();
                 if (scannedItems != null)
                 {
+                    // Third writer of the shared list. Stamp the watermark too, or the Auto Sell
+                    // tab reads its own sequence as stale on the next frame and pays the ~49 ms
+                    // scan again for data that is already here.
                     this.autoSellBagItems = scannedItems;
+                    this.autoSellBagItemsSeq = bagSeq;
+                    this.autoSellBagItemsSource = this.autoSellScanSource;
                     this.SeedPetFeedFoodCacheFromBackpackItems(scannedItems);
                     this.petFeedNextFullBackpackFoodScanAt = now + 6f;
                     return scannedItems.Count;

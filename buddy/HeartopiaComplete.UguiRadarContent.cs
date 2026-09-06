@@ -1221,6 +1221,11 @@ namespace HeartopiaMod
             {
                 return;
             }
+
+            // RunRadar alone cannot force the collectable scan: RefreshCollectableScan is throttled
+            // and rejects it, so the button was already close to inert for gather data. Clearing the
+            // stamp is the same idiom FarmWalkFeature uses to demand a fresh scan.
+            this.mapResNextScanAt = 0f;
             this.RunRadar();
         }
 

@@ -518,15 +518,29 @@ namespace HeartopiaMod
             // back to scanning the instant the node reported collected, and the loot that the
             // gather had just spilled was left behind.
             //
-            // ⚠️ THIS IS A HOLD, NOT A CONFIRMATION. Nothing here watches an item actually reach the
-            // bag — it simply stands still for a moment. If pickup turns out to need walking ONTO
-            // the drops rather than standing near them, this window will not be enough and the fix
-            // belongs somewhere else entirely.
-            this.farmLootHoldUntil = Time.unscaledTime + FarmLootHoldSeconds;
+            // IT IS A CONFIRMATION NOW. The warning that used to live here — "nothing watches an
+            // item actually reach the bag, it simply stands still for a moment" — was true and
+            // expensive: a blind 1.5 s on EVERY node, which over one overnight run of 3251 node
+            // visits is roughly 81 minutes spent standing still.
+            //
+            // RefreshBackPackEvent is exactly the missing signal, and BackpackCacheFeature already
+            // turns it into a per-storage sequence. Record the sequence here; the hold in Farm.cs
+            // ends the moment it moves. The 1.5 s stays as the ceiling for the case the hook is not
+            // installed, or the drop is one the bag never reports.
+            // ALREADY IN THE BAG? THEN THERE IS NOTHING TO WAIT FOR. The dwell ends on the bag
+            // refresh now, so by the time this runs the loot event has usually ALREADY fired —
+            // which made the first version of this fix wait for a SECOND event that never came and
+            // burn the full ceiling anyway. Ask what the dwell saw instead of asking the future.
+            bool lootAlreadyLanded = this.auraCollectNodeConfirmedAt >= 0f
+                && this.auraCollectLastBackpackAt >= this.auraCollectNodeConfirmedAt;
+
+            this.farmLootHoldUntil = lootAlreadyLanded ? 0f : (Time.unscaledTime + FarmLootHoldSeconds);
+            this.farmLootHoldBagSeq = this.GetBackpackChangeSeq(BackpackStorageBackpack);
         }
 
         private const float FarmLootHoldSeconds = 1.5f;
         private float farmLootHoldUntil;
+        private long farmLootHoldBagSeq = -1L;
 
         public void OnToastDetected(string msg)
         {

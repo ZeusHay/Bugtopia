@@ -377,6 +377,8 @@ namespace HeartopiaMod
             // path is the rule this file exists to enforce, and the hooks must be re-armed per
             // world because the detour engine is rebuilt with the scene.
             this.RegisterWorldReadyCallback("WorldObjectCacheHooks", this.OnWorldReadyInstallWorldObjectCache);
+            this.RegisterWorldReadyCallback("BackpackChangeHook", this.OnWorldReadyInstallBackpackChangeHook);
+            this.EnsureFarmTownHopWorldHooks();
 
             // Diagnostic only: reports whether the two ClassInjector hooks that look like dead code
             // really are (InjectionGateCanary.cs). Counts only ever grow, so one sample per world

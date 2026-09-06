@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Sandbox plugin used as a development console: load it through plugin.load, poke at the game
+       and at the live mod instance, edit, rebuild, load again with the same id. No game restart.
+
+         dotnet build tools/DevProbe/DevProbe.csproj -c Release
+
+       No 0Harmony / MonoMod / [DllImport] / Thread / Timer anywhere in here: the host rejects an
+       assembly carrying any of them before the bytes are loaded, because each one makes the load
+       context uncollectible and kills hot reload. -->
+
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>DevProbe</AssemblyName>
+    <RootNamespace>DevProbe</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>10.0</LangVersion>
+    <DebugType>portable</DebugType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <BugtopiaDll Condition="'$(BugtopiaDll)' == ''">$(MSBuildThisFileDirectory)..\..\buddy\bin\BepInEx\Release\bugtopia.dll</BugtopiaDll>
+    <InteropDir Condition="'$(InteropDir)' == ''">E:\SteamLibrary\steamapps\common\Heartopia\BepInEx\interop</InteropDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="bugtopia">
+      <HintPath>$(BugtopiaDll)</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(InteropDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(InteropDir)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

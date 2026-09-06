@@ -323,13 +323,19 @@ namespace HeartopiaMod
             public float petFeedScanRadiusMeters;
             public float netCookInterval;
             public float netCookScanRadiusMeters;
+            public int netCookStoveLimit;
             public bool netCookMiniGameOnly;
             public bool netCookMoveIngredients;
+            public bool farmTownHopEnabled;
+            public bool farmAreaGlideDisabled;
+            public int farmTownHopLapsThreshold;
             public bool netCookRememberStoves;
             public bool netCookSlotManualMode;
             public bool netCookShowStoveMarkers;
             public bool netCookStovePickEnabled;
-            public bool netCookAutoScanEnabled;
+            // Stored negated so a config saved before this field existed (bool -> false) means
+            // "not disabled" and the code default survives, instead of forcing the feature off.
+            public bool netCookAutoScanDisabled;
             public bool netCookCookableOnly;
             public string netCookSlotPrefs;
             public bool netCookCaptureOwnOnly;

@@ -164,7 +164,10 @@ namespace HeartopiaMod
 
                         // Standing over the loot the last node dropped (see FinishCollectingCycle).
                         // After the repair gate on purpose — a repair in progress outranks it.
-                        if (Time.unscaledTime < this.farmLootHoldUntil)
+                        // Ceiling, not a duration: the bag moving IS the loot landing.
+                        if (Time.unscaledTime < this.farmLootHoldUntil
+                            && (!this.IsBackpackChangeHookLive()
+                                || this.GetBackpackChangeSeq(BackpackStorageBackpack) == this.farmLootHoldBagSeq))
                         {
                             this.autoFarmStatus = "Picking up the drop...";
                             break;
@@ -568,6 +571,13 @@ namespace HeartopiaMod
                     }
                 case HeartopiaComplete.AutoFarmState.MovingToLocation:
                     {
+                        // A glide owns the player until it lands; nothing else may move him.
+                        if (this.IsFarmAreaGliding)
+                        {
+                            this.autoFarmStatus = "Crossing to the area...";
+                            break;
+                        }
+
                         // Auto Repair coordination: hold the location hop while a repair runs.
                         if (this.IsAutoRepairBusy())
                         {
@@ -727,10 +737,31 @@ namespace HeartopiaMod
                                 num2++;
                                 if (num2 >= this.farmLocations.Count)
                                 {
+                                    // Every waypoint rejected: no enabled type has one. This exits
+                                    // WITHOUT touching the rotation bookkeeping, so it can never
+                                    // close a lap — worth seeing when it happens.
+                                    ModLogger.Msg("[TownHop] rotation found NO enabled waypoint after "
+                                        + num2 + " candidates (idx now " + this.currentLocationIndex + ").");
                                     goto IL_4AB;
                                 }
                             }
                             farmLocation = farmLocation2;
+
+                            // ROUTE CLOSED. The rotation only ever moves forward and wraps with
+                            // % Count, so an index that did not advance past where it started is a
+                            // completed lap of every enabled waypoint in this town. With one
+                            // waypoint enabled, every relocation is a lap — which is correct, that
+                            // IS the whole route.
+                            this.NoteFarmTownHopStop(farmLocation2.Name);
+                            bool lapClosed = this.currentLocationIndex <= num;
+                            ModLogger.Msg("[TownHop] rotation " + num + " -> " + this.currentLocationIndex
+                                + " (" + (farmLocation2.Name ?? "?") + ", type=" + (farmLocation2.Type ?? "?")
+                                + ", skipped=" + num2 + "/" + this.farmLocations.Count + ")"
+                                + (lapClosed ? "  ** LAP CLOSED **" : string.Empty));
+                            if (lapClosed)
+                            {
+                                this.NoteFarmTownHopLapCompleted();
+                            }
                         IL_4AB:
                             bool flag19 = farmLocation == null;
                             if (flag19)
@@ -745,6 +776,13 @@ namespace HeartopiaMod
                             }
                             else
                             {
+                                // The waypoint the farm is now working. Node selection is scoped to
+                                // it (see FarmAreaWorkRadiusMeters), which is what makes a lap of
+                                // this rotation mean "every area visited once" instead of "the
+                                // greedy nearest-node walk happened to pass through".
+                                this.farmActiveLocationPos = farmLocation.Position;
+                                this.farmActiveLocationName = farmLocation.Name;
+
                                 // Travel there on foot (and by vehicle on a long haul) when the
                                 // user asked for it. Both switches are independent: walking is
                                 // useful without the vehicle, and the vehicle only ever shortens a
@@ -759,8 +797,19 @@ namespace HeartopiaMod
                                 }
 
                                 this.autoFarmStatus = "Moving to " + farmLocation.Name + "...";
-                                this.FarmTeleportTo(this.ApplyForagingAreaTeleportOffset(farmLocation.Position),
-                                    "area:" + farmLocation.Name, farmLocation.Position);
+                                this.BeginFarmAreaTransitionTiming(farmLocation.Name, farmLocation.Position);
+                                Vector3 areaTarget = this.ApplyForagingAreaTeleportOffset(farmLocation.Position);
+                                if (this.TryBeginFarmAreaGlide(areaTarget, farmLocation.Name))
+                                {
+                                    // The glide performs the arrival itself; the bookkeeping the
+                                    // warp path does still has to happen exactly once.
+                                    this.NoteFarmAreaTeleportBookkeeping("area:" + farmLocation.Name);
+                                    this.farmState = HeartopiaComplete.AutoFarmState.LoadingArea;
+                                    this.autoFarmTimer = 0f;
+                                    break;
+                                }
+
+                                this.FarmTeleportTo(areaTarget, "area:" + farmLocation.Name, farmLocation.Position);
                                 this.farmState = HeartopiaComplete.AutoFarmState.LoadingArea;
                                 this.autoFarmTimer = 0f;
                             }
@@ -769,9 +818,17 @@ namespace HeartopiaMod
                     }
                 case HeartopiaComplete.AutoFarmState.LoadingArea:
                     {
-                        bool flag20 = this.autoFarmTimer >= this.areaLoadDelay;
+                        // THE SLIDER IS A CEILING, NOT A DURATION. The area is loaded when its
+                        // nodes are actually there, and a scan that POSTDATES the teleport says so
+                        // — waiting out the rest of a fixed four seconds after that is dead time on
+                        // every single relocation. The slider still bounds the wait for the case
+                        // the scan never confirms.
+                        bool areaScanned = this.liveCollectableScanCompletedAt >= this.lastFarmTeleportAt
+                            && this.autoFarmTimer >= FarmAreaLoadMinSeconds;
+                        bool flag20 = areaScanned || this.autoFarmTimer >= this.areaLoadDelay;
                         if (flag20)
                         {
+                            this.NoteFarmAreaLoaded();
                             this.farmState = HeartopiaComplete.AutoFarmState.WaitingForNodes;
                             this.autoFarmTimer = 0f;
                         }
@@ -864,6 +921,7 @@ namespace HeartopiaMod
                             }
 
                             this.autoFarmStatus = $"Node found! Teleporting ({value2:F0}m)...";
+                            this.NoteFarmAreaFirstNode();
                             this.FarmTeleportTo(this.ApplyForagingNodeTeleportOffset(vector2.Value, waitingNodeLabel),
                                 "node:" + (waitingNodeLabel ?? "unlabelled"), vector2.Value);
                             this.lastNodePosition = vector2.Value;
@@ -1141,6 +1199,18 @@ namespace HeartopiaMod
         // kind   — what we are hopping to ("node:Contaminated", "area:Sea Area 4", ...).
         // source — the TRUE resource/area position, before any Stealth Foraging Y offset. The
         //          offset only ever goes into `position`, so this pair is what the trace compares.
+        // The parts of FarmTeleportTo that are about the FARM rather than about moving: the glide
+        // does its own movement but must not skip these, or the tour survives a relocation and the
+        // teleport throttle never sees the hop.
+        private void NoteFarmAreaTeleportBookkeeping(string kind)
+        {
+            this.lastFarmTeleportAt = Time.unscaledTime;
+            if (kind != null && kind.StartsWith("area:"))
+            {
+                this.ResetFarmTour();
+            }
+        }
+
         private void FarmTeleportTo(Vector3 position, string kind = "unknown", Vector3 source = default)
         {
             // Walk-to-node mode, step 0 probes. Purely observational — the hop below is unchanged.
@@ -2020,6 +2090,8 @@ namespace HeartopiaMod
             }
 
             this.auraCollectNodeConfirmedAt = Time.unscaledTime;
+            // The dwell now blocks on a scan that postdates this instant; let it come.
+            this.RequestImmediateCollectableScan();
             if (endMs > nowUnixMs)
             {
                 // Real server cooldown end for OUR node — the visited stamp uses it verbatim.
@@ -2060,6 +2132,8 @@ namespace HeartopiaMod
                 || this.auraCollectOurNetIds.Contains(netId))
             {
                 this.auraCollectNodeConfirmedAt = Time.unscaledTime;
+                // The dwell now blocks on a scan that postdates this instant; let it come.
+                this.RequestImmediateCollectableScan();
                 this.AutoFarmLog($"Aura collect confirmed by CollectObjectShowEvent (netId={netId})");
             }
         }
@@ -2139,6 +2213,8 @@ namespace HeartopiaMod
             if (this.auraCollectNodeAbsentTicks >= 3)
             {
                 this.auraCollectNodeConfirmedAt = Time.unscaledTime;
+                // The dwell now blocks on a scan that postdates this instant; let it come.
+                this.RequestImmediateCollectableScan();
                 this.AutoFarmLog($"Aura node left axe-checker (netId={this.auraCollectNodeOwnerNetId}) -> collected");
             }
         }
@@ -2171,6 +2247,8 @@ namespace HeartopiaMod
                 if (this.auraCollectNodeEntitySeen)
                 {
                     this.auraCollectNodeConfirmedAt = now;
+                    // The dwell now blocks on a scan that postdates this instant; let it come.
+                    this.RequestImmediateCollectableScan();
                     this.AutoFarmLog($"Aura node probe: entity/component despawned (netId={this.auraCollectNodeOwnerNetId}) -> collected");
                 }
                 else if (!this.auraCollectNodeDiagLogged)
@@ -2207,6 +2285,8 @@ namespace HeartopiaMod
                 || (cooldownRead && (coldEndTimeMs > nowUnixMs || availableNum == 0)))
             {
                 this.auraCollectNodeConfirmedAt = now;
+                // The dwell now blocks on a scan that postdates this instant; let it come.
+                this.RequestImmediateCollectableScan();
             }
         }
 
@@ -2312,6 +2392,7 @@ namespace HeartopiaMod
             {
                 this.auraCollectNodeConfirmedAt = now;
                 this.AutoFarmLog($"Aura collect confirmed by live scan (node flipped cold) after {this.autoFarmTimer:F1}s");
+                this.RequestImmediateCollectableScan();
             }
 
             // DESPAWN-family confirm — the half the cooldown test cannot see.
@@ -2334,6 +2415,8 @@ namespace HeartopiaMod
                 && this.liveCollectableScanCompletedAt > this.auraCollectNodeSeenPresentAt)
             {
                 this.auraCollectNodeConfirmedAt = now;
+                // The dwell now blocks on a scan that postdates this instant; let it come.
+                this.RequestImmediateCollectableScan();
                 this.AutoFarmLog($"Aura collect confirmed by live scan (node despawned) after {this.autoFarmTimer:F1}s");
             }
 
@@ -2346,7 +2429,10 @@ namespace HeartopiaMod
                 || liveNodeFound
                 || this.auraCollectNodeSeenPresentAt >= 0f;
 
-            if (this.auraCollectNodeConfirmedAt >= 0f && this.autoFarmTimer >= 0.5f && nodePresent)
+            // 0.25 s, not 0.5 s: this floor only exists so a confirm arriving in the same frame as
+            // the arrival cannot be processed before the dwell has state to process. `nodePresent`
+            // is what actually guards the still-streaming case.
+            if (this.auraCollectNodeConfirmedAt >= 0f && this.autoFarmTimer >= 0.25f && nodePresent)
             {
                 // The scan is the arbiter against neighbor-misbound event confirms: when a scan
                 // NEWER than the confirmation still sees the node warm, the confirm was for some
@@ -2370,14 +2456,25 @@ namespace HeartopiaMod
                 bool liveContradictsConfirm = !livePostConfirmScan || (liveNodeFound && !liveNodeCold);
                 if (!liveContradictsConfirm)
                 {
-                    // Hop 1s after the loot actually landed in the backpack (RefreshBackPackEvent);
-                    // when no bag refresh was seen this dwell, 1s after the collect confirmation.
-                    // Unrelated bag traffic (a neighbour's loot, anything else filling the bag) must not
-                    // slide the anchor forever — 3s after the confirm the hop goes regardless.
-                    float hopAnchor = Mathf.Max(this.auraCollectNodeConfirmedAt, this.auraCollectLastBackpackAt);
-                    if (now - hopAnchor >= 1f || now - this.auraCollectNodeConfirmedAt >= 3f)
+                    // THE BAG EVENT IS THE ANSWER, NOT A HEAD START. RefreshBackPackEvent firing
+                    // during this dwell IS the proof the loot landed; the code used to wait a
+                    // further second after it, which bought nothing and was the bulk of the pause
+                    // between nodes. With the bag confirmed, go now.
+                    //
+                    // Without a bag refresh this dwell there is nothing to be sure of, so the old
+                    // one-second wait after the collect confirmation stays as the fallback, and the
+                    // three-second cap still releases a dwell whose bag traffic never arrived.
+                    bool bagConfirmedThisDwell = this.auraCollectLastBackpackAt >= this.auraCollectNodeConfirmedAt;
+                    if (bagConfirmedThisDwell
+                        || now - this.auraCollectNodeConfirmedAt >= 1f
+                        || now - this.auraCollectNodeConfirmedAt >= 3f)
                     {
                         this.AutoFarmLog($"Aura collect done after {this.autoFarmTimer:F1}s at {this.lastNodePosition} (bagRefresh={(this.auraCollectLastBackpackAt >= 0f ? "yes" : "none")})");
+                        // It paid out, so it was never dead: an old streak must not carry over.
+                        this.ClearFarmNodeFailure(this.lastNodePosition);
+                        // The per-lap node tally. Restoring the feature brought the file but not
+                        // this call, so every lap reported "0 node(s)" while collecting fine.
+                        this.NoteFarmTownHopNodeFound();
                         // We just drained it — block for its real remaining cooldown.
                         this.StampVisitedNode(this.lastNodePosition, now + this.GetVisitedColdStampSeconds(knownColdEndMs));
                         this.FinishCollectingCycle();
@@ -2493,9 +2590,33 @@ namespace HeartopiaMod
                 }
 
                 this.AutoFarmLog($"Aura collect wait timed out after {this.autoFarmTimer:F1}s at {this.lastNodePosition} (marker={markerState}, label={(string.IsNullOrEmpty(nodeMarkerLabel) ? "<none>" : nodeMarkerLabel)}, clicked={this.autoCollectClickedSinceArrival})");
-                // Cooldown evidence at timeout => real/fallback block; otherwise short retry (streaming lag).
+                // Cooldown evidence at timeout => real/fallback block; otherwise short retry
+                // (streaming lag) — but only while "lag" is still a credible explanation. Past the
+                // failure limit the node is treated as dead and parked for the long stamp, so the
+                // area can finish, the rotation can advance and the lap can close.
                 bool timedOutCold = (markerFound && markerOnCooldown) || (liveNodeFound && liveNodeCold);
-                this.StampVisitedNode(this.lastNodePosition, now + (timedOutCold ? this.GetVisitedColdStampSeconds(knownColdEndMs) : FarmVisitedRetryStampSeconds));
+                float timeoutStamp;
+                if (timedOutCold)
+                {
+                    timeoutStamp = this.GetVisitedColdStampSeconds(knownColdEndMs);
+                    this.ClearFarmNodeFailure(this.lastNodePosition);
+                }
+                else
+                {
+                    int failures = this.NoteFarmNodeFailure(this.lastNodePosition);
+                    bool dead = failures >= FarmDeadNodeFailureLimit;
+                    timeoutStamp = dead ? FarmVisitedColdStampMaxSeconds : FarmVisitedRetryStampSeconds;
+                    if (dead)
+                    {
+                        this.MarkFarmNodeDead(this.lastNodePosition);
+                        // ModLogger, not AutoFarmLog: the farm log is gated behind a build flag, so
+                        // the first night of this running produced no evidence either way about
+                        // whether the protection fired at all.
+                        ModLogger.Msg($"[Farm] dead node at {this.lastNodePosition} after {failures} failed attempt(s) — skipped for the rest of this town ({this.farmDeadNodes.Count} dead here).");
+                    }
+                }
+
+                this.StampVisitedNode(this.lastNodePosition, now + timeoutStamp);
                 this.FinishCollectingCycle();
                 return;
             }
@@ -2656,6 +2777,204 @@ namespace HeartopiaMod
             return this.TryGetLiveNodeColdState(nodePosition, minScanCompletedAt, out onCooldown, out _);
         }
 
+        // A marker with no live entity behind it. This is the OTHER half of the cold check, and its
+        // absence is what made the farm tour nodes it had already picked: the cold path only ever
+        // answers "this entity is on cooldown", and a picked mushroom has no cooldown — it is
+        // REMOVED from the world (measured, see FarmVisitedColdStampMaxSeconds). So the entity
+        // vanishes, TryGetLiveNodeColdState finds nothing and returns false, the caller reads that
+        // as "not known cold" and teleports to a marker that outlived its node.
+        //
+        // TWO GUARDS, because absence of evidence is not evidence of absence:
+        //   - a scan older than the caller's freshness bar cannot testify at all;
+        //   - a scan that produced ZERO entities is indistinguishable from a resolve failure, and
+        //     believing it would mark every node in the town as gone and stop the farm dead.
+        // ── DEAD NODES ─────────────────────────────────────────────────────────────────────────
+        // Some nodes simply cannot be collected: the aura fires, the server never answers, the
+        // entity never goes cold. The timeout path used to give those the SHORT retry stamp (15 s)
+        // because "no cooldown evidence" was read as "streaming lag, try again soon" — true for a
+        // node that is merely late, false for one that is broken. A broken node therefore came back
+        // every 15 s forever, its area never read as empty, the rotation never advanced past it and
+        // the lap never closed, which meant the town change never fired either. One bad mushroom
+        // could hold the whole AFK loop hostage.
+        //
+        // So failures are counted per position, and past the limit the node is parked for the long
+        // stamp instead. It is not banned permanently: the stamp expires, and a town change clears
+        // the table outright, so a node that was broken by a transient server state gets another
+        // chance in the next town rather than being written off for the session.
+        private const int FarmDeadNodeFailureLimit = 2;
+
+        // Same 1.5 m pairing the cold lookup uses, so "this node" means the same thing everywhere.
+        private const float FarmDeadNodeMatchRadius = 1.5f;
+
+        private readonly List<KeyValuePair<Vector3, int>> farmNodeFailureCounts = new List<KeyValuePair<Vector3, int>>();
+
+        // Nodes given up on for the REST OF THIS TOWN. A time stamp cannot express that: measured
+        // over a full night, the farm cycled 64 distinct positions about 51 times each, because the
+        // 600 s park expired sooner than the ~11 minute tour took to come back around. The node was
+        // therefore re-targeted on essentially every lap, which is most of what the night was spent
+        // doing. Only leaving the town clears this.
+        private readonly List<Vector3> farmDeadNodes = new List<Vector3>();
+
+        internal void ClearFarmDeadNodes()
+        {
+            this.farmDeadNodes.Clear();
+            this.farmNodeFailureCounts.Clear();
+        }
+
+        private void MarkFarmNodeDead(Vector3 node)
+        {
+            if (!this.IsFarmNodeDead(node))
+            {
+                this.farmDeadNodes.Add(node);
+            }
+        }
+
+        private bool IsFarmNodeDead(Vector3 node)
+        {
+            float radiusSqr = FarmDeadNodeMatchRadius * FarmDeadNodeMatchRadius;
+            for (int i = 0; i < this.farmDeadNodes.Count; i++)
+            {
+                Vector3 delta = this.farmDeadNodes[i] - node;
+                if ((delta.x * delta.x) + (delta.z * delta.z) <= radiusSqr)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Returns the failure count AFTER recording this one.
+        private int NoteFarmNodeFailure(Vector3 node)
+        {
+            float radiusSqr = FarmDeadNodeMatchRadius * FarmDeadNodeMatchRadius;
+            for (int i = 0; i < this.farmNodeFailureCounts.Count; i++)
+            {
+                Vector3 delta = this.farmNodeFailureCounts[i].Key - node;
+                if ((delta.x * delta.x) + (delta.z * delta.z) <= radiusSqr)
+                {
+                    int next = this.farmNodeFailureCounts[i].Value + 1;
+                    this.farmNodeFailureCounts[i] = new KeyValuePair<Vector3, int>(this.farmNodeFailureCounts[i].Key, next);
+                    return next;
+                }
+            }
+
+            this.farmNodeFailureCounts.Add(new KeyValuePair<Vector3, int>(node, 1));
+            return 1;
+        }
+
+        // A node that finally paid out was never dead — drop its record so a later transient miss
+        // starts from zero instead of inheriting an old streak.
+        private void ClearFarmNodeFailure(Vector3 node)
+        {
+            float radiusSqr = FarmDeadNodeMatchRadius * FarmDeadNodeMatchRadius;
+            for (int i = this.farmNodeFailureCounts.Count - 1; i >= 0; i--)
+            {
+                Vector3 delta = this.farmNodeFailureCounts[i].Key - node;
+                if ((delta.x * delta.x) + (delta.z * delta.z) <= radiusSqr)
+                {
+                    this.farmNodeFailureCounts.RemoveAt(i);
+                }
+            }
+        }
+
+        // ── AREA TRANSITION TIMING ─────────────────────────────────────────────────────────────
+        // Is the long hop between areas actually what costs the time? The log carries no per-line
+        // timestamp, so the question cannot be answered from a night's file — it has to be measured
+        // in place. Three numbers, once per transition: distance, how long until the area was
+        // declared loaded, and how long until the first node was actually targeted there.
+        //
+        // This exists to settle whether replacing the teleport with a fast glide would help. A
+        // teleport is instant and pays for STREAMING the destination; a glide does not remove that
+        // streaming, it only spreads it out and adds travel time on top. If the numbers show the
+        // wait is streaming, a glide makes it worse, and the fix belongs in the load gate instead.
+        private float farmAreaTransitionStartedAt = -1f;
+        private float farmAreaTransitionLoadedAt = -1f;
+        private float farmAreaTransitionDistance;
+        private string farmAreaTransitionName = string.Empty;
+
+        private void BeginFarmAreaTransitionTiming(string name, Vector3 target)
+        {
+            this.farmAreaTransitionStartedAt = Time.unscaledTime;
+            this.farmAreaTransitionLoadedAt = -1f;
+            this.farmAreaTransitionName = name ?? "?";
+            try { this.farmAreaTransitionDistance = Vector3.Distance(Camera.main.transform.position, target); }
+            catch { this.farmAreaTransitionDistance = -1f; }
+        }
+
+        private void NoteFarmAreaLoaded()
+        {
+            if (this.farmAreaTransitionStartedAt >= 0f && this.farmAreaTransitionLoadedAt < 0f)
+            {
+                this.farmAreaTransitionLoadedAt = Time.unscaledTime;
+            }
+        }
+
+        private void NoteFarmAreaFirstNode()
+        {
+            if (this.farmAreaTransitionStartedAt < 0f)
+            {
+                return;
+            }
+
+            float now = Time.unscaledTime;
+            float toLoaded = this.farmAreaTransitionLoadedAt >= 0f
+                ? this.farmAreaTransitionLoadedAt - this.farmAreaTransitionStartedAt
+                : -1f;
+            ModLogger.Msg($"[FarmTiming] {this.farmAreaTransitionName}: {this.farmAreaTransitionDistance:F0}m | loaded in {toLoaded:F2}s | first node at {now - this.farmAreaTransitionStartedAt:F2}s");
+            this.farmAreaTransitionStartedAt = -1f;
+        }
+
+        // Floor under the area-load wait. A scan can complete in the same frame the teleport lands,
+        // before the client has actually streamed the area in, so the confirmation is only believed
+        // after this much has passed.
+        private const float FarmAreaLoadMinSeconds = 0.4f;
+
+        // How far from the active waypoint a node still counts as "in this area". The spawn areas
+        // in farmLocations are tens of metres across and the nearest neighbours are ~90 m apart, so
+        // this comfortably covers one area without reaching into the next.
+        private const float FarmAreaWorkRadiusMeters = 70f;
+
+        // The waypoint currently being worked. Zero = none committed yet (a run that started in
+        // WaitingForNodes without relocating), which must not scope anything.
+        private Vector3 farmActiveLocationPos = Vector3.zero;
+        private string farmActiveLocationName = string.Empty;
+
+        private bool IsNodeInsideActiveFarmArea(Vector3 nodePosition)
+        {
+            if (this.farmActiveLocationPos == Vector3.zero)
+            {
+                return true;    // nothing committed yet — do not scope, or the farm targets nothing
+            }
+
+            // Horizontal only. A node on a rock above the area is still in the area.
+            float dx = nodePosition.x - this.farmActiveLocationPos.x;
+            float dz = nodePosition.z - this.farmActiveLocationPos.z;
+            return (dx * dx) + (dz * dz) <= FarmAreaWorkRadiusMeters * FarmAreaWorkRadiusMeters;
+        }
+
+        private bool IsLiveNodeGone(Vector3 nodePosition, float minScanCompletedAt)
+        {
+            if (this.liveCollectableScanCompletedAt < minScanCompletedAt || this.liveCollectableColds.Count == 0)
+            {
+                return false;
+            }
+
+            // Same 1.5 m match radius the cold lookup uses, so a marker that pairs with an entity
+            // there pairs with it here too.
+            const float MatchRadiusSqr = 2.25f;
+            for (int i = 0; i < this.liveCollectableColds.Count; i++)
+            {
+                Vector3 delta = this.liveCollectableColds[i].Position - nodePosition;
+                if ((delta.x * delta.x) + (delta.z * delta.z) < MatchRadiusSqr)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         // coldEndUnixMs = the entity's real coldEndTime (unix ms) when on cooldown; 0 when warm or
         // unreadable (some families never set it — callers fall back to the 120s stamp).
         private bool TryGetLiveNodeColdState(Vector3 nodePosition, float minScanCompletedAt, out bool onCooldown, out long coldEndUnixMs)
@@ -2789,6 +3108,21 @@ namespace HeartopiaMod
                                 {
                                     continue;
                                 }
+
+                                // Marker outlived its node: the thing was picked and removed, and
+                                // the marker list has not been rebuilt yet. Without this the farm
+                                // teleports to the empty spot, dwells, times out and comes back.
+                                if (this.IsLiveNodeGone(child.position, unscaledTime - 6f))
+                                {
+                                    continue;
+                                }
+
+                                // Given up on in this town. Not a cooldown and not a timer: the
+                                // node answered repeatedly that it cannot be collected.
+                                if (this.IsFarmNodeDead(child.position))
+                                {
+                                    continue;
+                                }
                                 bool flag6 = false;
                                 foreach (Vector3 vector2 in this.recentlyVisitedNodes.Keys)
                                 {
@@ -2909,6 +3243,23 @@ namespace HeartopiaMod
                                     if (!flag15)
                                     {
                                         if (child.position.sqrMagnitude < 0.01f)
+                                        {
+                                            continue;
+                                        }
+
+                                        // SCOPED TO THE ACTIVE WAYPOINT. Without this the search was
+                                        // "nearest enabled marker anywhere on the map", with no
+                                        // distance cap at all: standing at Truffle Spawn it would
+                                        // happily target a Button mushroom across the town, then
+                                        // target something back near Truffle from there. That is the
+                                        // going-back-and-forth — the rotation was picking areas the
+                                        // node search then ignored, so no area was ever finished and
+                                        // "a completed lap" meant nothing.
+                                        //
+                                        // Out of range is SKIPPED, not merely deprioritised: the
+                                        // waypoint is done when its own area is empty, and that is
+                                        // exactly the signal that advances the rotation.
+                                        if (!this.IsNodeInsideActiveFarmArea(child.position))
                                         {
                                             continue;
                                         }
@@ -3327,6 +3678,15 @@ namespace HeartopiaMod
                 // being restarted often, it was reached once in an entire log while Oyster (index
                 // 1) was reached seven times. -1 makes index 0 the first stop instead.
                 this.currentLocationIndex = -1;
+
+                // No waypoint committed yet, so node selection is unscoped until the first
+                // relocation — otherwise a run started standing inside an area would target
+                // nothing. The lap count restarts with the rotation it measures.
+                this.farmActiveLocationPos = Vector3.zero;
+                this.farmActiveLocationName = string.Empty;
+                this.ClearFarmDeadNodes();
+                this.ResetFarmTownHopLapCount();
+
                 this.ClearApproachFailureStamps();
                 this.cameraRotationAttempts = 0;
 

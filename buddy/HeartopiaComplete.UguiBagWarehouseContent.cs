@@ -34,8 +34,9 @@ namespace HeartopiaMod
     //    (BoundIndex + entry fields + selection/batch/qty/hold state) decides which slots rebind;
     //    everything else is untouched. A selection click therefore rebinds exactly the affected
     //    cells (old selected + new selected), not the pool.
-    //  - A full data reload (Scan) changes the list reference/count: the same assignment +
-    //    signature pass re-covers every slot from index 0 — still zero Destroy/Instantiate.
+    //  - A full data reload (now EnsureTransferItemsFresh, event-driven; the Scan button is gone)
+    //    changes the list reference/count: the same assignment + signature pass re-covers every
+    //    slot from index 0 — still zero Destroy/Instantiate.
     //
     // The −/+ stepper hold-repeat (IMGUI: DrawTransferQtyStepButton/BeginTransferQtyHold/
     // UpdateTransferQtyHoldRepeat) is rebuilt here with its OWN state fields — the IMGUI
@@ -281,13 +282,12 @@ namespace HeartopiaMod
             handle.SourceListenerWired = sourceWired;
             PlaceUguiTopLeft(handle.SourceDropdown.gameObject, pad, 146f, 120f, 28f);
 
+            // Scan Items is gone: EnsureTransferItemsFresh keeps the list current off the game's
+            // own bag-change event, so Transfer takes the slot the button used to sit in.
             float buttonsX = pad + 120f + 12f;
-            GameObject scanBtn = this.CreateUguiSecondaryButton(block.transform, "ScanButton",
-                this.L("Scan Items"), new System.Action(this.OnUguiTransferScanClicked));
-            PlaceUguiTopLeft(scanBtn, buttonsX, 143f, 130f, 34f);
             GameObject transferBtn = this.CreateUguiPrimaryButton(block.transform, "TransferButton",
                 this.L("Transfer"), new System.Action(this.OnUguiTransferTransferClicked));
-            PlaceUguiTopLeft(transferBtn, buttonsX + 130f + 8f, 143f, 130f, 34f);
+            PlaceUguiTopLeft(transferBtn, buttonsX, 143f, 130f, 34f);
 
             // Multi / Full stack (DrawSwitchToggle localizes its labels, so this does too).
             float toggleW = (innerW - 12f) * 0.5f;
@@ -585,15 +585,6 @@ namespace HeartopiaMod
             this.RefreshUguiTransferAfterAction(handle);
         }
 
-        // IMGUI "Scan Items" (Gui.cs:1368-1373).
-        private void OnUguiTransferScanClicked()
-        {
-            this.transferItems = this.ScanTransferItems();
-            this.selectedTransferIndex = -1;
-            this.transferBatch.Clear();
-            this.RefreshUguiTransferAfterAction(this.uguiShellBagWarehouse);
-        }
-
         // IMGUI "Transfer" (Gui.cs:1374-1385) — the chunk-vs-direct branch verbatim.
         private void OnUguiTransferTransferClicked()
         {
@@ -732,6 +723,11 @@ namespace HeartopiaMod
                 this.SyncUguiToggleFromField(handle.MultiToggle, this.transferMultiSelectMode);
                 this.SyncUguiToggleFromField(handle.FullStackToggle, this.transferSelectFullStack);
 
+                // Replaces the Scan Items button. Runs before the layout signature so a list that
+                // just changed is reflected in the same frame, and it refuses to swap the list under
+                // a live click or a running +/- hold (see EnsureTransferItemsFresh).
+                this.EnsureTransferItemsFresh();
+
                 // Conditional layout (batch bar / grid vs empty states).
                 int signature = this.ComputeUguiTransferLayoutSignature();
                 if (signature != handle.LayoutSignature)
@@ -860,7 +856,7 @@ namespace HeartopiaMod
             {
                 string empty = this.transferItems != null
                     ? ("No stacks in " + this.GetTransferScanSourceLabel().ToLowerInvariant() + ".")
-                    : "Press Scan Items to load inventory from BackPackSystem.";
+                    : "Loading inventory from BackPackSystem...";
                 if (!string.Equals(empty, handle.ShownEmpty, StringComparison.Ordinal))
                 {
                     handle.ShownEmpty = empty;

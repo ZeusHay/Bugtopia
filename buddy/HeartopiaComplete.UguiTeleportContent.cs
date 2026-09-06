@@ -487,12 +487,10 @@ namespace HeartopiaMod
             handle.StatusLabel = this.CreateUguiLabel(block.transform, "Status", "", 12f, Color.yellow, false);
             PlaceUguiTopLeft(handle.StatusLabel, pad, 12f, w - pad * 2f, 22f);
 
-            GameObject refreshBtn = this.CreateUguiSecondaryButton(block.transform, "Refresh", this.L("Refresh NPCs"),
-                new System.Action(this.OnUguiTeleportNpcsRefreshClicked));
-            PlaceUguiTopLeft(refreshBtn, pad, 40f, 120f, 26f);
-
+            // Refresh NPCs is gone: the list rebuilds off the world-object edge counter
+            // (ProcessUguiShellTeleportNpcsOnUpdate). Search takes the row it used to share.
             GameObject searchLabel = this.CreateUguiBodyLabel(block.transform, "SearchLabel", this.L("Search"), 12f);
-            PlaceUguiTopLeft(searchLabel, pad + 132f, 43f, 48f, 20f);
+            PlaceUguiTopLeft(searchLabel, pad, 43f, 48f, 20f);
 
             // LIVE per-keystroke filtering — IMGUI recomputes the filtered list from
             // npcTeleportSearchText every repaint, so every keystroke re-filters here too.
@@ -501,7 +499,7 @@ namespace HeartopiaMod
             handle.SearchField = this.CreateUguiInputField(block.transform, "SearchField",
                 handle.LastSearchApplied, 40,
                 new System.Action<string>(this.OnUguiTeleportNpcsSearchChanged));
-            PlaceUguiTopLeft(handle.SearchField.gameObject, pad + 184f, 40f, w - pad - (pad + 184f), 26f);
+            PlaceUguiTopLeft(handle.SearchField.gameObject, pad + 52f, 40f, w - pad - (pad + 52f), 26f);
 
             Transform rowsContent;
             this.CreateUguiTeleportScroll(block.transform, "Rows", 8f, 76f, w - 16f, h - 84f, 10f, out rowsContent);
@@ -574,7 +572,7 @@ namespace HeartopiaMod
                 }
                 string reason = string.IsNullOrWhiteSpace(this.npcTeleportSearchText)
                         && (this.cachedNpcTeleportEntries == null || this.cachedNpcTeleportEntries.Count == 0)
-                    ? "Press Refresh NPCs"
+                    ? "Loading NPCs..."
                     : "Live location unavailable";
                 int idx = 0;
                 foreach (string npcName in preferredNames)
@@ -627,24 +625,19 @@ namespace HeartopiaMod
             }
         }
 
-        private void OnUguiTeleportNpcsRefreshClicked()
-        {
-            UguiShellTeleportNpcsHandle handle = this.uguiShellTeleportNpcs;
-            if (handle == null || handle.Root == null)
-            {
-                return;
-            }
-            try
-            {
-                this.GetTeleportNpcEntries(true);
-            }
-            catch (Exception ex)
-            {
-                ModLogger.Msg("[UguiShell] Teleport NPC refresh error: " + ex.Message);
-            }
-            this.RefreshUguiShellTeleportNpcStatus(handle);
-            this.RebuildUguiShellTeleportNpcRows(handle);
-        }
+        // Auto-rebuild watermark. NPC positions come out of the game's component registry now, so
+        // the list is only ever stale after something spawned or despawned — which is exactly what
+        // the edge counter reports. -1 forces the first pass.
+        private int uguiTeleportNpcsSeenEdgeCount = -1;
+        private float uguiTeleportNpcsFloorUntil;
+
+        // Floor, not an interval. The rebuild used to be gated by `now >= nextRebuildAt` ANDed with
+        // the edge test, which meant an NPC that streamed in still waited out the remaining 3 s.
+        // The edge is the trigger; this only bounds how often it can fire.
+        //
+        // Measured in the running game: 0.9 / 3.7 ms per rebuild (the first call of a session adds
+        // ~110 ms of one-off Mono method resolution). Same floor as the stove sweep.
+        private const float UguiTeleportNpcsRebuildFloorSeconds = 0.35f;
 
         private void ProcessUguiShellTeleportNpcsOnUpdate()
         {
@@ -657,6 +650,21 @@ namespace HeartopiaMod
 
             try
             {
+                // Replaces having to press Refresh NPCs. Throttled because the rebuild also walks
+                // the table map, and gated on the world actually moving: with nobody spawning, the
+                // previous answer is still the right one and the interval passes for free.
+                float now = Time.unscaledTime;
+                int edges = this.GetWorldObjectEdgeCount();
+                if (now >= this.uguiTeleportNpcsFloorUntil
+                    && edges != this.uguiTeleportNpcsSeenEdgeCount
+                    && this.IsGameDataQueryable && !Input.GetMouseButton(0))
+                {
+                    this.uguiTeleportNpcsSeenEdgeCount = edges;
+                    this.uguiTeleportNpcsFloorUntil = now + UguiTeleportNpcsRebuildFloorSeconds;
+                    this.GetTeleportNpcEntries(true);
+                    this.RebuildUguiShellTeleportNpcRows(handle);
+                }
+
                 // .text-vs-last-applied poll compare (uguiPocDropdownPollFallback idiom): catches
                 // a missed onValueChanged AND — via the second branch — IMGUI-side edits of the
                 // shared search field. Because the live binding writes npcTeleportSearchText on
@@ -1403,6 +1411,9 @@ namespace HeartopiaMod
         // Both sections' statuses change ASYNC after a click (server round-trips resolved by the
         // event hooks / world-scan timeout in SpawnVehicleFeature.cs), so the 1s tick keeps them
         // and the row lists fresh without requiring the user to leave and re-enter the sub-tab.
+        private int uguiTeleportVehiclesSeenEdgeCount = -1;
+        private float uguiTeleportVehiclesNextScanAt;
+
         private void ProcessUguiShellTeleportSpawnVehicleOnUpdate()
         {
             UguiShellTeleportSpawnVehicleHandle handle = this.uguiShellTeleportSpawnVehicle;
@@ -1424,6 +1435,30 @@ namespace HeartopiaMod
                     return;
                 }
                 handle.NextRefreshAt = Time.unscaledTime + 1f;
+
+                // Same treatment as the NPC list: the vehicle scan reads the component registry
+                // through the shared primitive, so it is only stale after a spawn or a despawn.
+                // The Scan / Rescan button stays as the manual override.
+                // Floored for the same reason the collectable scan is: during a load the edge
+                // counter moves every frame, and the panel's own 1 s tick is not a long enough leash
+                // for a full component walk. Vehicles do not come and go often enough to need one.
+                int vehicleEdges = this.GetWorldObjectEdgeCount();
+                if (vehicleEdges != this.uguiTeleportVehiclesSeenEdgeCount
+                    && Time.unscaledTime >= this.uguiTeleportVehiclesNextScanAt
+                    && this.IsGameDataQueryable && !Input.GetMouseButton(0))
+                {
+                    this.uguiTeleportVehiclesSeenEdgeCount = vehicleEdges;
+                    this.uguiTeleportVehiclesNextScanAt = Time.unscaledTime + 3f;
+                    try
+                    {
+                        this.TryScanLiveVehicles(out string autoStatus);
+                        this.liveVehicleStatus = autoStatus;
+                    }
+                    catch (Exception scanEx)
+                    {
+                        this.liveVehicleStatus = "Scan failed: " + scanEx.Message;
+                    }
+                }
 
                 this.RefreshUguiTeleportSpawnVehicleStatusLabels(handle);
                 string signature = this.BuildUguiTeleportSpawnVehicleSignature();
